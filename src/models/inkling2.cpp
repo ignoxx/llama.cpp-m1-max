@@ -157,6 +157,37 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2::post_load_data() {
+    if (getenv("LLAMA_CONV_FOLD_DISABLE")) {
+        return;
+    }
+
+    const int64_t n_conv = hparams.n_shortconv_l_cache;
+
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto & layer = layers[il];
+
+        // the K and V convolutions of the full-attention layers add dynamic taps before the scale
+        const bool dynamic = !hparams.is_swa(il);
+        const std::pair<ggml_tensor *, bool> convs[] = {
+            { layer.attn_k_conv, dynamic }, { layer.attn_v_conv, dynamic }, { layer.attn_post_conv, false }, { layer.ffn_post_conv, false },
+        };
+
+        for (const auto & [weight, has_dynamic] : convs) {
+            const float scale = has_dynamic ? 1.0f : 1.0f/sqrtf(n_conv + 1);
+            conv_folded[weight] = concat_weights({ weight }, { weight->ne[0], weight->ne[1], 1 }, (std::string(weight->name) + ".folded").c_str(),
+                    [n_conv, scale](float * w, size_t n) {
+                        for (size_t i = 0; i < n; i += n_conv) {
+                            w[i + n_conv - 1] += 1.0f;
+                            for (int64_t k = 0; k < n_conv; ++k) {
+                                w[i + k] *= scale;
+                            }
+                        }
+                    });
+        }
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }
@@ -227,7 +258,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
-    ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
+    const auto & folded = static_cast<const llama_model_inkling2 &>(model).conv_folded;
+    const auto it = folded.find(weight);
+    const bool is_folded = it != folded.end();
+
+    ggml_tensor * out = ggml_ssm_conv(ctx0, x, is_folded ? it->second : weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -246,6 +281,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
             out = ggml_add(ctx0, out, term);
         }
+    }
+
+    if (is_folded) {
+        // the residual is in the weights, and the scale too without dynamic taps
+        return dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
     }
 
     return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));

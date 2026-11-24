@@ -70,6 +70,8 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
 }
 
 void llama_model_inkling2_loop::post_load_data() {
+    llama_model_inkling2::post_load_data();
+
     const int64_t n_embd = hparams.n_embd;
     const int64_t rank   = gate_rank;
 

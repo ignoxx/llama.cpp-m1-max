@@ -2532,6 +2532,12 @@ struct llama_model_falcon_h1 : public llama_model_base {
 };
 
 struct llama_model_inkling2 : public llama_model_base {
+    // short-convolution weights with the residual folded into the current-token tap and, without dynamic taps, the
+    // output scale: (cur + conv(x, w))*s = conv(x, (w + e_last)*s). Keyed by the original weight (post_load_data)
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> conv_folded;
+
+    void post_load_data() override;
+
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <functional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1111,7 +1112,9 @@ protected:
     llama_model_params params;
 
     // a new weight with the data of srcs back to back, in the buffer type of srcs[0]; the model owns its buffer
-    ggml_tensor * concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name);
+    // edit, if set, changes the concatenated data (as floats, F32 sources only) before the upload
+    ggml_tensor * concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name,
+            const std::function<void(float * data, size_t n)> & edit = nullptr);
 
     struct impl;
     std::unique_ptr<impl> pimpl;
