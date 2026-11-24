@@ -2333,7 +2333,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 }
 
 ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name,
-        const std::function<void(float * data, size_t n)> & edit) {
+        const std::function<void(uint8_t * data, size_t nbytes)> & edit) {
     GGML_ASSERT(!srcs.empty() && srcs[0]->buffer);
 
     const ggml_type type = srcs[0]->type;
@@ -2369,8 +2369,7 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
         offs += ggml_nbytes(src);
     }
     if (edit) {
-        GGML_ASSERT(type == GGML_TYPE_F32);
-        edit((float *) data.data(), nbytes/sizeof(float));
+        edit(data.data(), nbytes);
     }
     ggml_backend_tensor_set(dst, data.data(), 0, nbytes);
 

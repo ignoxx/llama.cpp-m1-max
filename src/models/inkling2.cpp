@@ -176,14 +176,32 @@ void llama_model_inkling2::post_load_data() {
         for (const auto & [weight, has_dynamic] : convs) {
             const float scale = has_dynamic ? 1.0f : 1.0f/sqrtf(n_conv + 1);
             conv_folded[weight] = concat_weights({ weight }, { weight->ne[0], weight->ne[1], 1 }, (std::string(weight->name) + ".folded").c_str(),
-                    [n_conv, scale](float * w, size_t n) {
-                        for (size_t i = 0; i < n; i += n_conv) {
+                    [n_conv, scale](uint8_t * data, size_t nbytes) {
+                        float * w = (float *) data;
+                        for (size_t i = 0; i < nbytes/sizeof(float); i += n_conv) {
                             w[i + n_conv - 1] += 1.0f;
                             for (int64_t k = 0; k < n_conv; ++k) {
                                 w[i + k] *= scale;
                             }
                         }
                     });
+        }
+
+        if (dynamic) {
+            for (ggml_tensor * proj : { layer.attn_k_conv_proj, layer.attn_v_conv_proj }) {
+                const size_t row = proj->nb[1];
+                conv_proj_rev[proj] = concat_weights({ proj }, { proj->ne[0], proj->ne[1], 1 }, (std::string(proj->name) + ".rev").c_str(),
+                        [n_conv, row](uint8_t * data, size_t nbytes) {
+                            std::vector<uint8_t> tmp(n_conv*row);
+                            for (size_t h = 0; h < nbytes/(n_conv*row); ++h) {
+                                uint8_t * rows = data + h*n_conv*row;
+                                memcpy(tmp.data(), rows, n_conv*row);
+                                for (int64_t l = 0; l < n_conv; ++l) {
+                                    memcpy(rows + l*row, tmp.data() + (n_conv - 1 - l)*row, row);
+                                }
+                            }
+                        });
+            }
         }
     }
 }
@@ -251,7 +269,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_tensor * state,
         ggml_tensor * history,
         llm_graph_input_rs * inp,
-        int64_t offset) {
+        int64_t offset,
+        bool taps_rev) {
     const int64_t n_conv       = hparams.n_shortconv_l_cache;
     const int64_t n_channels   = cur->ne[0];
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
@@ -268,7 +287,18 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     const auto it = folded.find(weight);
     const bool is_folded = it != folded.end();
 
-    ggml_tensor * out = ggml_ssm_conv(ctx0, x, is_folded ? it->second : weight);
+    ggml_tensor * w = is_folded ? it->second : weight;
+    const bool has_dynamic = dynamic != nullptr;
+
+    if (dynamic && taps_rev && n_tokens == 1) {
+        // one token: the taps are per-head offsets of the conv weights, conv(x, w) + sum_k x_k*tap_k = conv(x, w + tap)
+        const int64_t n_heads = dynamic->ne[0]/n_conv;
+        w = ggml_add(ctx0, ggml_reshape_3d(ctx0, w, n_conv, n_channels/n_heads, n_heads), ggml_reshape_3d(ctx0, dynamic, n_conv, 1, n_heads));
+        w = ggml_reshape_2d(ctx0, w, n_conv, n_channels);
+        dynamic = nullptr;
+    }
+
+    ggml_tensor * out = ggml_ssm_conv(ctx0, x, w);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 
     if (dynamic) {
@@ -277,7 +307,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         dynamic = ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens);
 
         for (int64_t lag = 0; lag < n_conv; ++lag) {
-            ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], lag*dynamic->nb[0]);
+            const int64_t i_tap  = taps_rev ? n_conv - 1 - lag : lag;
+            ggml_tensor * tap    = ggml_view_3d(ctx0, dynamic, 1, n_heads, n_tokens, dynamic->nb[1], dynamic->nb[2], i_tap*dynamic->nb[0]);
             ggml_tensor * window = ggml_view_3d(ctx0, x, n_seq_tokens, n_channels, n_seqs, x->nb[1], x->nb[2], (n_conv - 1 - lag)*x->nb[0]);
 
             window = ggml_cont(ctx0, ggml_transpose(ctx0, window));
@@ -291,10 +322,10 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     if (is_folded) {
         // the residual is in the weights, and the scale too without dynamic taps
-        return dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
+        return has_dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((has_dynamic ? 2 : 1)*n_conv + 1));
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
@@ -417,10 +448,18 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // self-attention
     {
         ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+        // the dynamic taps in reverse lag order when post_load_data made the reversed projections
+        const auto & rev = static_cast<const llama_model_inkling2 &>(model).conv_proj_rev;
+        auto conv_proj = [&](ggml_tensor * proj) {
+            const auto it = rev.find(proj);
+            return it == rev.end() ? proj : it->second;
+        };
+        const bool taps_rev = !is_swa && rev.count(layer.attn_k_conv_proj) && rev.count(layer.attn_v_conv_proj);
+
         ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_k_conv_proj, inputs[1]), state, history, recr, 0);
+                is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_k_conv_proj), inputs[1]), state, history, recr, 0, taps_rev);
         ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
+                is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_v_conv_proj), inputs[2]), state, history, recr, n_embd_k_gqa, taps_rev);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);

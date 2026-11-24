@@ -2536,6 +2536,10 @@ struct llama_model_inkling2 : public llama_model_base {
     // output scale: (cur + conv(x, w))*s = conv(x, (w + e_last)*s). Keyed by the original weight (post_load_data)
     std::unordered_map<const ggml_tensor *, ggml_tensor *> conv_folded;
 
+    // the K and V dynamic-tap projections of the full-attention layers with the taps of each head in reverse lag order,
+    // so the taps line up with the conv weights (tap of lag l multiplies input n_conv - 1 - l). Keyed by the original
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> conv_proj_rev;
+
     void post_load_data() override;
 
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -2573,7 +2577,8 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * state,
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
-                int64_t offset);
+                int64_t offset,
+                bool taps_rev = false);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
 
     protected:
