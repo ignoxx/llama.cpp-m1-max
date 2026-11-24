@@ -971,6 +971,19 @@ typedef struct {
     uint64_t nb2;
 } ggml_metal_kargs_ssm_conv;
 
+#define GGML_METAL_DEPTH_MIX_MAX_STATES 16
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_query;
+    int32_t  n_state;
+    uint64_t nb_c1;  // cur row stride
+    uint64_t nb_q1;  // query row stride
+    uint64_t nb_s1;  // states: per state, per token
+    uint64_t nb_s2;
+    float    eps;
+} ggml_metal_kargs_depth_mix;
+
 typedef struct {
     int64_t  d_state;
     int64_t  d_inner;

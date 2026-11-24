@@ -10108,6 +10108,73 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// ggml_compute_forward_depth_mix
+
+void ggml_compute_forward_depth_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cur    = dst->src[0];
+    const ggml_tensor * query  = dst->src[1];
+    const ggml_tensor * states = dst->src[2];
+
+    const int64_t n_embd  = cur->ne[0];
+    const int64_t n_tok   = cur->ne[1];
+    const int64_t n_query = query->ne[1];
+    const int64_t n_state = states ? states->ne[1] : 0;
+
+    const float eps = ggml_get_op_params_f32(dst, 0);
+    const float kq_scale = 1.0f/sqrtf((float) n_embd);
+
+    std::vector<float> norm(n_embd);
+    std::vector<float> p(n_state + 1);
+
+    for (int64_t t = params->ith; t < n_tok; t += params->nth) {
+        const float * c = (const float *) ((const char *) cur->data + t*cur->nb[1]);
+
+        float ss = 0.0f;
+        for (int64_t e = 0; e < n_embd; ++e) {
+            ss += c[e]*c[e];
+        }
+        const float scale = 1.0f/sqrtf(ss/n_embd + eps);
+        for (int64_t e = 0; e < n_embd; ++e) {
+            norm[e] = c[e]*scale;
+        }
+
+        auto state = [&](int64_t i) -> const float * {
+            return i == 0 ? norm.data() : (const float *) ((const char *) states->data + (i - 1)*states->nb[1] + t*states->nb[2]);
+        };
+
+        for (int64_t j = 0; j < n_query; ++j) {
+            const float * q = (const float *) ((const char *) query->data + j*query->nb[1]);
+
+            float max = -INFINITY;
+            for (int64_t i = 0; i <= n_state; ++i) {
+                const float * s = state(i);
+                float dot = 0.0f;
+                for (int64_t e = 0; e < n_embd; ++e) {
+                    dot += s[e]*q[e];
+                }
+                p[i] = dot*kq_scale;
+                max = std::max(max, p[i]);
+            }
+            float sum = 0.0f;
+            for (int64_t i = 0; i <= n_state; ++i) {
+                p[i] = expf(p[i] - max);
+                sum += p[i];
+            }
+
+            float * d = (float *) ((char *) dst->data + t*dst->nb[2]) + j;
+            for (int64_t e = 0; e < n_embd; ++e) {
+                float acc = 0.0f;
+                for (int64_t i = 0; i <= n_state; ++i) {
+                    acc += p[i]*state(i)[e];
+                }
+                d[e*n_query] = acc/sum;
+            }
+        }
+    }
+}
+
 // ggml_compute_forward_ssm_conv
 
 static void ggml_compute_forward_ssm_conv_f32(

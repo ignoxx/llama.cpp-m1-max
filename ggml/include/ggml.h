@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_DEPTH_MIX,
+
         GGML_OP_COUNT,
     };
 
@@ -2318,6 +2320,17 @@ extern "C" {
             struct ggml_tensor  * v,
             struct ggml_tensor  * d,
             bool                  masked);
+
+    // attention over depth (Inkling 2 block attention residuals), for each token t and query j:
+    //   states = [rms_norm(cur[:, t]), states[:, 0, t], ..., states[:, n-1, t]]  (states are already normalized, may be NULL)
+    //   p = softmax(states^T query[:, j] / sqrt(n_embd)),  result[j, :, t] = states p
+    // cur [n_embd, n_tokens], query [n_embd, n_query], states [n_embd, n, n_tokens] -> result [n_query, n_embd, n_tokens]
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            struct ggml_tensor  * states,
+            float                 eps);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,

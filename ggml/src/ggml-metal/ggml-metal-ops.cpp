@@ -363,6 +363,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_ssm_conv(ctx, idx);
             } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                n_fuse = ggml_metal_op_depth_mix(ctx, idx);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
@@ -1791,6 +1795,47 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * cur    = op->src[0];
+    const ggml_tensor * query  = op->src[1];
+    const ggml_tensor * states = op->src[2];
+
+    ggml_metal_kargs_depth_mix args = {
+        /*.n_embd  =*/ (int32_t) cur->ne[0],
+        /*.n_query =*/ (int32_t) query->ne[1],
+        /*.n_state =*/ states ? (int32_t) states->ne[1] : 0,
+        /*.nb_c1   =*/ cur->nb[1],
+        /*.nb_q1   =*/ query->nb[1],
+        /*.nb_s1   =*/ states ? states->nb[1] : 0,
+        /*.nb_s2   =*/ states ? states->nb[2] : 0,
+        /*.eps     =*/ ggml_get_op_params_f32(op, 0),
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib);
+
+    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const size_t smem = GGML_PAD((nth/32)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),   1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(query), 2);
+    // without states the kernel never reads its buffer, bind cur in its place
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(states ? states : cur), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, cur->ne[1], query->ne[1], 1, nth, 1, 1);
 
     return 1;
 }

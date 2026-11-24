@@ -220,6 +220,12 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    if (!getenv("LLAMA_MIX_UNFUSED")) {
+        // one op: the norm of cur, the scores, the softmax and the weighted sum
+        return ggml_depth_mix(ctx0, ggml_reshape_2d(ctx0, cur, n_embd, n_tokens), ggml_reshape_2d(ctx0, query, n_embd, ggml_nelements(query)/n_embd),
+                blocks.empty() ? nullptr : mix_stack(blocks), 1e-6f);
+    }
+
     // [norm(b_n-1), ..., norm(b_0), norm(cur)]
     ggml_tensor * states = mix_stack({cur});
     if (!blocks.empty()) {

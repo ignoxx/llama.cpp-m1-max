@@ -2395,6 +2395,39 @@ struct test_glu_split : public test_case {
     }
 };
 
+// GGML_OP_DEPTH_MIX
+struct test_depth_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_tokens;
+    const int64_t n_query;
+    const int64_t n_state;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_tokens, n_query, n_state);
+    }
+
+    test_depth_mix(int64_t n_embd = 2304, int64_t n_tokens = 1, int64_t n_query = 1, int64_t n_state = 3)
+        : n_embd(n_embd), n_tokens(n_tokens), n_query(n_query), n_state(n_state) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_query);
+        ggml_set_name(cur, "cur");
+        ggml_set_name(query, "query");
+
+        ggml_tensor * states = nullptr;
+        if (n_state > 0) {
+            states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_state, n_tokens);
+            ggml_set_name(states, "states");
+        }
+
+        ggml_tensor * out = ggml_depth_mix(ctx, cur, query, states, 1e-6f);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_GLU_OP_SITU, split only, f32
 struct test_situ : public test_case {
     const std::array<int64_t, 4> ne_a;
@@ -11357,6 +11390,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (int64_t n_state : {0, 1, 5, 12}) {
+        test_cases.emplace_back(new test_depth_mix(2304, 1, 1, n_state));
+        test_cases.emplace_back(new test_depth_mix(2304, 7, 3, n_state));
+        test_cases.emplace_back(new test_depth_mix(100, 33, 4, n_state));
     }
 
     for (float lb : {0.0f, 3.0f}) {

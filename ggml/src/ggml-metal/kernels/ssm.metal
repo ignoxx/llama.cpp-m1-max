@@ -474,3 +474,89 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+// one threadgroup per (token, query): see ggml_depth_mix
+kernel void kernel_depth_mix_f32(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const char * cur,
+        device const char * query,
+        device const char * states,
+        device       char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]],
+        ushort   nsg[[simdgroups_per_threadgroup]]) {
+    const int ntg = ntg3.x;
+    const int t = tgpig.x;
+    const int j = tgpig.y;
+
+    const int n_embd  = args.n_embd;
+    const int n_state = args.n_state;
+    const int n_acc   = n_state + 2; // sum of squares of cur, cur.q, then s_i.q
+
+    device const float * c = (device const float *) (cur   + t*args.nb_c1);
+    device const float * q = (device const float *) (query + j*args.nb_q1);
+    device const char  * s = states + t*args.nb_s2;
+
+    float acc[GGML_METAL_DEPTH_MIX_MAX_STATES + 2];
+    for (int k = 0; k < n_acc; ++k) {
+        acc[k] = 0.0f;
+    }
+
+    for (int e = tiitg; e < n_embd; e += ntg) {
+        const float qe = q[e];
+        const float ce = c[e];
+        acc[0] += ce*ce;
+        acc[1] += ce*qe;
+        for (int i = 0; i < n_state; ++i) {
+            acc[2 + i] += ((device const float *) (s + i*args.nb_s1))[e]*qe;
+        }
+    }
+
+    for (int k = 0; k < n_acc; ++k) {
+        const float v = simd_sum(acc[k]);
+        if (tiisg == 0) {
+            shmem[sgitg*n_acc + k] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot[GGML_METAL_DEPTH_MIX_MAX_STATES + 2];
+    for (int k = 0; k < n_acc; ++k) {
+        float v = 0.0f;
+        for (int g = 0; g < nsg; ++g) {
+            v += shmem[g*n_acc + k];
+        }
+        tot[k] = v;
+    }
+
+    const float scale    = 1.0f/sqrt(tot[0]/n_embd + args.eps);
+    const float kq_scale = 1.0f/sqrt((float) n_embd);
+
+    // softmax over [norm(cur), s_0, ..., s_n-1]
+    float p[GGML_METAL_DEPTH_MIX_MAX_STATES + 1];
+    p[0] = tot[1]*scale*kq_scale;
+    float max = p[0];
+    for (int i = 0; i < n_state; ++i) {
+        p[1 + i] = tot[2 + i]*kq_scale;
+        max = fmax(max, p[1 + i]);
+    }
+    float sum = 0.0f;
+    for (int i = 0; i <= n_state; ++i) {
+        p[i] = exp(p[i] - max);
+        sum += p[i];
+    }
+    const float inv_sum = 1.0f/sum;
+
+    device float * d = (device float *) dst + (int64_t) t*args.n_query*n_embd + j;
+    for (int e = tiitg; e < n_embd; e += ntg) {
+        float v = p[0]*(c[e]*scale);
+        for (int i = 0; i < n_state; ++i) {
+            v += p[1 + i]*((device const float *) (s + i*args.nb_s1))[e];
+        }
+        d[(int64_t) e*args.n_query] = v*inv_sum;
+    }
+}
