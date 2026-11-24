@@ -2429,6 +2429,30 @@ struct test_l2_norm_clip : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV_STEP
+struct test_ssm_conv_step : public test_case {
+    const int64_t n;
+    const int64_t d_inner;
+    const int64_t n_seqs;
+
+    std::string vars() override {
+        return VARS_TO_STR3(n, d_inner, n_seqs);
+    }
+
+    test_ssm_conv_step(int64_t n = 4, int64_t d_inner = 2304, int64_t n_seqs = 1) : n(n), d_inner(d_inner), n_seqs(n_seqs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // past as a channel slice of a wider state history, as in the graph
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n - 1, 3*d_inner, n_seqs);
+        ggml_tensor * past = ggml_view_3d(ctx, hist, n - 1, d_inner, n_seqs, hist->nb[1], hist->nb[2], d_inner*hist->nb[1]);
+        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_seqs);
+        ggml_tensor * c    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
+        ggml_tensor * out  = ggml_ssm_conv_step(ctx, past, cur, c);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_DEPTH_MIX
 struct test_depth_mix : public test_case {
     const int64_t n_embd;
@@ -11424,6 +11448,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (int64_t n_seqs : {1, 3}) {
+        test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs));
+        test_cases.emplace_back(new test_ssm_conv_step(3, 1024, n_seqs));
+        test_cases.emplace_back(new test_ssm_conv_step(6, 37, n_seqs));
     }
 
     for (bool with_mul : {false, true}) {

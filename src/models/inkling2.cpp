@@ -278,17 +278,37 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    const auto & folded = static_cast<const llama_model_inkling2 &>(model).conv_folded;
+    const auto it = folded.find(weight);
+    const bool is_folded = it != folded.end();
+    const bool has_dynamic = dynamic != nullptr;
+
+    // one token of one sequence, the weights folded: the conv and the next state in one op, then one copy into the cache
+    if (n_tokens == 1 && n_seqs == 1 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) && !getenv("LLAMA_CONV_STEP_DISABLE")) {
+        ggml_tensor * w = it->second;
+        if (dynamic) {
+            const int64_t n_heads = dynamic->ne[0]/n_conv;
+            w = ggml_add(ctx0, ggml_reshape_3d(ctx0, w, n_conv, n_channels/n_heads, n_heads), ggml_reshape_3d(ctx0, dynamic, n_conv, 1, n_heads));
+            w = ggml_reshape_2d(ctx0, w, n_conv, n_channels);
+        }
+
+        ggml_tensor * res = ggml_ssm_conv_step(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w);
+
+        const size_t row_size = state->nb[1];
+        ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, 1, row_size,
+                inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_2d(ctx0, res, (n_conv - 1)*n_channels, 1, res->nb[1], n_channels*ggml_element_size(res)), cell));
+
+        ggml_tensor * out = ggml_view_2d(ctx0, res, n_channels, 1, res->nb[1], 0);
+        return has_dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
 
-    const auto & folded = static_cast<const llama_model_inkling2 &>(model).conv_folded;
-    const auto it = folded.find(weight);
-    const bool is_folded = it != folded.end();
-
     ggml_tensor * w = is_folded ? it->second : weight;
-    const bool has_dynamic = dynamic != nullptr;
 
     if (dynamic && taps_rev && n_tokens == 1) {
         // one token: the taps are per-head offsets of the conv weights, conv(x, w) + sum_k x_k*tap_k = conv(x, w + tap)

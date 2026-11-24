@@ -1120,9 +1120,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "DEPTH_MIX",
+    "SSM_CONV_STEP",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1240,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "depth_mix(x)",
+    "ssm_conv_step(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5685,6 +5687,31 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_ssm_conv_step
+
+struct ggml_tensor * ggml_ssm_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c) {
+    const int64_t n       = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t n_seqs  = past->ne[2];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(c) && past->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float));
+    GGML_ASSERT(past->ne[0] == n - 1 && past->ne[1] == d_inner && cur->ne[0] == d_inner && ggml_nrows(cur) == n_seqs);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n*d_inner, n_seqs);
+
+    result->op     = GGML_OP_SSM_CONV_STEP;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = c;
 
     return result;
 }

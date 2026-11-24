@@ -436,6 +436,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_DEPTH_MIX,
+        GGML_OP_SSM_CONV_STEP,
 
         GGML_OP_COUNT,
     };
@@ -2331,6 +2332,15 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+    // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
+    // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]
+    // result [d_inner + (n-1)*d_inner, n_seqs]: y, then the next past (the last n-1 window values of each channel)
+    GGML_API struct ggml_tensor * ggml_ssm_conv_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * c);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,

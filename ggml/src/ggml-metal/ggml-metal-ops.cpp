@@ -367,6 +367,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_depth_mix(ctx, idx);
             } break;
+        case GGML_OP_SSM_CONV_STEP:
+            {
+                n_fuse = ggml_metal_op_ssm_conv_step(ctx, idx);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
@@ -1795,6 +1799,42 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * past = op->src[0];
+    const ggml_tensor * cur  = op->src[1];
+    const ggml_tensor * c    = op->src[2];
+
+    ggml_metal_kargs_ssm_conv_step args = {
+        /*.n       =*/ (int32_t) c->ne[0],
+        /*.d_inner =*/ (int32_t) c->ne[1],
+        /*.nb_p1   =*/ past->nb[1],
+        /*.nb_p2   =*/ past->nb[2],
+        /*.nb_x1   =*/ cur->nb[1],
+        /*.nb_c1   =*/ c->nb[1],
+        /*.nb1     =*/ op->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_step(lib);
+
+    const int nth = 256;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),    3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (c->ne[1] + nth - 1)/nth, past->ne[2], 1, nth, 1, 1);
 
     return 1;
 }

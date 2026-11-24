@@ -560,3 +560,41 @@ kernel void kernel_depth_mix_f32(
         d[(int64_t) e*args.n_query] = v*inv_sum;
     }
 }
+
+// one thread per channel, see ggml_ssm_conv_step
+kernel void kernel_ssm_conv_step_f32(
+        constant ggml_metal_kargs_ssm_conv_step & args,
+        device const char * past,
+        device const char * cur,
+        device const char * c,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int r = tgpig.x*ntg.x + tpitg.x;
+    const int s = tgpig.y;
+    if (r >= args.d_inner) {
+        return;
+    }
+
+    const int n = args.n;
+
+    device const float * p  = (device const float *) (past + r*args.nb_p1 + s*args.nb_p2);
+    device const float * cw = (device const float *) (c    + r*args.nb_c1);
+    device       float * y  = (device       float *) (dst  + s*args.nb1);
+    device       float * st = y + args.d_inner + r*(n - 1);
+
+    const float x = ((device const float *) (cur + s*args.nb_x1))[r];
+
+    float sumf = 0.0f;
+    for (int k = 0; k < n - 1; ++k) {
+        sumf += p[k]*cw[k];
+    }
+    sumf += x*cw[n - 1];
+    y[r] = sumf;
+
+    for (int k = 0; k < n - 2; ++k) {
+        st[k] = p[k + 1];
+    }
+    st[n - 2] = x;
+}

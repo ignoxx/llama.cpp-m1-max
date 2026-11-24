@@ -1913,6 +1913,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:
             return has_simdgroup_reduction;
+        case GGML_OP_SSM_CONV_STEP:
+            return true;
         case GGML_OP_DEPTH_MIX:
             return has_simdgroup_reduction && (op->src[2] == NULL || op->src[2]->ne[1] <= GGML_METAL_DEPTH_MIX_MAX_STATES);
         case GGML_OP_RWKV_WKV6:
