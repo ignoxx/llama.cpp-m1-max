@@ -286,6 +286,44 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// [MUL +] L2_NORM + SCALE: a norm clip, x*w*s/max(|x*w|, eps); the optional MUL takes x as src0 and a weight w of
+// whole rows as src1, broadcast over the rows of x (w->ne[1] divides x->ne[1], one plane)
+static bool ggml_metal_fusion_check_l2_norm_scale(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const bool has_mul = fusion->id == GGML_METAL_FUSION_MUL_L2_NORM_SCALE;
+    const ggml_tensor * mul   = has_mul ? nodes[0] : nullptr;
+    const ggml_tensor * norm  = nodes[has_mul ? 1 : 0];
+    const ggml_tensor * scale = nodes[has_mul ? 2 : 1];
+
+    if (scale->src[0] != norm || scale->src[1] || scale->type != GGML_TYPE_F32 || ggml_get_op_params_f32(scale, 1) != 0.0f) {
+        return false;
+    }
+    if (norm->type != GGML_TYPE_F32 || norm->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous_rows(norm->src[0])) {
+        return false;
+    }
+    if (mul) {
+        const ggml_tensor * x = mul->src[0];
+        const ggml_tensor * w = mul->src[1];
+        if (norm->src[0] != mul || !ggml_are_same_shape(mul, x) || x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(w) || w->ne[0] != x->ne[0] || x->ne[1] % w->ne[1] != 0 ||
+            w->ne[2] != 1 || w->ne[3] != 1) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
@@ -861,6 +899,8 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_l2_norm_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_mul_l2_norm_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -878,6 +918,9 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_ADD_CHAIN, ops_add_7, {}, false, ggml_metal_fusion_check_add_chain },
 
     { GGML_METAL_FUSION_SNAKE, ops_snake, {}, false, ggml_metal_fusion_check_snake },
+
+    { GGML_METAL_FUSION_MUL_L2_NORM_SCALE, ops_mul_l2_norm_scale, {}, false, ggml_metal_fusion_check_l2_norm_scale },
+    { GGML_METAL_FUSION_L2_NORM_SCALE,     ops_l2_norm_scale,     {}, false, ggml_metal_fusion_check_l2_norm_scale },
 
     { GGML_METAL_FUSION_GDN_CACHE, ops_gdn_cache, {}, true, ggml_metal_fusion_check_gdn_cache },
 

@@ -188,6 +188,7 @@ kernel void kernel_l2_norm_impl(
         constant ggml_metal_kargs_l2_norm & args,
         device const char * src0,
         device       char * dst,
+        device const char * w0,
         threadgroup float * shmem_f32 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
@@ -204,12 +205,14 @@ kernel void kernel_l2_norm_impl(
 
     device const T0 * x = (device const T0 *) (src0 + i03*args.nb03 + i02*args.nb02 + i01*args.nb01);
     device       T  * y = (device       T  *) (dst  + i03*args.nb3  + i02*args.nb2  + i01*args.nb1);
+    device const T0 * w = (device const T0 *) (w0 + (args.has_mul ? (i01 % args.nw1)*args.nbw1 : 0));
 
     float sumf = 0.0f;
 
     // parallel sum
     for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
-        sumf += dot(x[i00], x[i00]);
+        const T0 xi = args.has_mul ? x[i00]*w[i00] : x[i00];
+        sumf += dot(xi, xi);
     }
     sumf = simd_sum(sumf);
 
@@ -227,7 +230,8 @@ kernel void kernel_l2_norm_impl(
     const float scale = 1.0f/max(sqrt(sumf), args.eps);
 
     for (int i00 = tpitg.x; i00 < args.ne00; i00 += ntg.x) {
-        y[i00] = x[i00] * scale;
+        const T0 xi = args.has_mul ? x[i00]*w[i00] : x[i00];
+        y[i00] = (xi * scale) * args.scale;
     }
 }
 

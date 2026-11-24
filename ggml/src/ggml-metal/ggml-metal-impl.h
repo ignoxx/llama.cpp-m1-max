@@ -680,6 +680,10 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
     float    eps;
+    float    scale;   // fused SCALE, 1 otherwise
+    int32_t  has_mul; // fused MUL by a weight of rows broadcast over the rows of src0
+    int32_t  nw1;     // weight rows
+    uint64_t nbw1;
 } ggml_metal_kargs_l2_norm;
 
 typedef struct {

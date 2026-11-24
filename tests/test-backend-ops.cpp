@@ -2395,6 +2395,40 @@ struct test_glu_split : public test_case {
     }
 };
 
+// MUL + L2_NORM + SCALE, the norm clip of Inkling 2 (fused on Metal)
+struct test_l2_norm_clip : public test_case {
+    const std::array<int64_t, 4> ne;
+    const bool with_mul;
+    const float t;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "L2_NORM_CLIP";
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne, with_mul, t);
+    }
+
+    test_l2_norm_clip(std::array<int64_t, 4> ne = {128, 24, 3, 1}, bool with_mul = true, float t = 5.0f)
+        : ne(ne), with_mul(with_mul), t(t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_name(x, "x");
+        if (with_mul) {
+            ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], ne[1]);
+            ggml_set_name(w, "w");
+            x = ggml_mul(ctx, x, w);
+        }
+        ggml_tensor * out = ggml_scale(ctx, ggml_l2_norm(ctx, x, t), t);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_DEPTH_MIX
 struct test_depth_mix : public test_case {
     const int64_t n_embd;
@@ -11390,6 +11424,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (bool with_mul : {false, true}) {
+        test_cases.emplace_back(new test_l2_norm_clip({128, 24, 1, 1}, with_mul, 5.0f));
+        test_cases.emplace_back(new test_l2_norm_clip({128, 8, 7, 1}, with_mul, 0.5f));
+        test_cases.emplace_back(new test_l2_norm_clip({16, 24, 5, 1}, with_mul, 2.0f));
+        test_cases.emplace_back(new test_l2_norm_clip({18, 6, 3, 2}, with_mul, 2.0f));
     }
 
     for (int64_t n_state : {0, 1, 5, 12}) {

@@ -4443,6 +4443,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_l2_norm_impl(ggml_metal_op_t ctx, int idx, bool has_mul, int n_fuse);
+
 int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
     int n_fuse = 1;
     const ggml_metal_fusion * fusion = nullptr;
@@ -4458,6 +4460,12 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SNAKE) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_snake_fused(ctx, idx);
+        }
+
+        // norm clip: MUL by a weight -> L2_NORM -> SCALE
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_L2_NORM_SCALE) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_l2_norm_impl(ctx, idx, true, n);
         }
 
         // MoE output reduction: experts * weights -> weighted sum
@@ -4614,21 +4622,36 @@ int ggml_metal_op_silu_back(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
-    ggml_tensor * op = ctx->node(idx);
+// L2_NORM, optionally fused with a following SCALE, or (from the MUL encoder, has_mul) a leading MUL by a weight
+static int ggml_metal_op_l2_norm_impl(ggml_metal_op_t ctx, int idx, bool has_mul, int n_fuse) {
+    ggml_tensor * first = ctx->node(idx);
+    ggml_tensor * last  = ctx->node(idx + n_fuse - 1);
+
+    // the L2_NORM node of the group, and the tensor it normalizes before the optional MUL
+    ggml_tensor * op = first;
+    for (int i = 0; i < n_fuse; ++i) {
+        if (ctx->node(idx + i)->op == GGML_OP_L2_NORM) {
+            op = ctx->node(idx + i);
+            break;
+        }
+    }
+    GGML_ASSERT(op->op == GGML_OP_L2_NORM);
+    const ggml_tensor * src = has_mul ? first->src[0] : op->src[0];
+    const ggml_tensor * w   = has_mul ? first->src[1] : nullptr;
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
-    GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
-    GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
+    GGML_TENSOR_LOCALS( int32_t, ne0, src, ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, src, nb);
+    GGML_TENSOR_LOCALS( int32_t, ne,  last, ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb,  last, nb);
 
-    GGML_ASSERT(ggml_is_contiguous_rows(op->src[0]));
+    GGML_ASSERT(ggml_is_contiguous_rows(src));
 
-    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
-    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(src);
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(last);
+    ggml_metal_buffer_id bid_w    = ggml_metal_get_buffer_id(w ? w : src);
 
     float eps;
     memcpy(&eps, op->op_params, sizeof(float));
@@ -4651,7 +4674,20 @@ int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
         /*.nb2   =*/ nb2,
         /*.nb3   =*/ nb3,
         /*.eps   =*/ eps,
+        /*.scale =*/ last->op == GGML_OP_SCALE ? ggml_get_op_params_f32(last, 0) : 1.0f,
+        /*.has_mul =*/ has_mul,
+        /*.nw1   =*/ w ? (int32_t) w->ne[1] : 1,
+        /*.nbw1  =*/ w ? w->nb[1] : 0,
     };
+
+    if (n_fuse > 1) {
+        for (int i = 1; i < n_fuse; ++i) {
+            if (!ggml_metal_op_concurrency_check(ctx, ctx->node(idx + i))) {
+                ggml_metal_op_concurrency_reset(ctx);
+                break;
+            }
+        }
+    }
 
     auto pipeline = ggml_metal_library_get_pipeline_l2_norm(lib, op);
 
@@ -4662,7 +4698,7 @@ int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
 
     int nth = 32; // SIMD width
 
-    while (nth < ne00 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+    while (nth < args.ne00 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
         nth *= 2;
     }
 
@@ -4674,12 +4710,27 @@ int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
     ggml_metal_encoder_set_buffer  (enc, bid_dst,  2);
+    ggml_metal_encoder_set_buffer  (enc, bid_w,    3);
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
 
-    return 1;
+    return n_fuse;
+}
+
+int ggml_metal_op_l2_norm(ggml_metal_op_t ctx, int idx) {
+    int n_fuse = 1;
+    if (ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_L2_NORM_SCALE) {
+            ctx->count_fusions(fusion);
+            n_fuse = n;
+        }
+    }
+
+    return ggml_metal_op_l2_norm_impl(ctx, idx, false, n_fuse);
 }
 
 int ggml_metal_op_group_norm(ggml_metal_op_t ctx, int idx) {
