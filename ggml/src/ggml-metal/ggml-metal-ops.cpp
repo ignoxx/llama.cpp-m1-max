@@ -959,7 +959,9 @@ int ggml_metal_op_glu(ggml_metal_op_t ctx, int idx) {
         /*.i00  =*/ op->src[1] ? 0 : i00,
         /*.i10  =*/ op->src[1] ? 0 : i10,
         /*.alpha=*/ alpha,
-        /*.limit=*/ limit
+        /*.limit=*/ limit,
+        /*.inv_alpha=*/ alpha != 0.0f ? 1.0f/alpha : 0.0f,
+        /*.inv_limit=*/ limit != 0.0f ? 1.0f/limit : 0.0f,
     };
 
     const int64_t nrows = ggml_nrows(op->src[0]);

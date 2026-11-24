@@ -264,6 +264,31 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
 }
 
+// control() for the Q, K and V inputs in one batched pass over the stacked controller weights: [n_embd, n_tokens, 3]
+ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * const inputs[3], ggml_tensor * messages, const loop_layer & loop) {
+    // [n_embd, n_tokens, 3]: the inputs, and the Q, K and V messages out of [n_ctrl, n_embd, n_tokens]
+    ggml_tensor * cur;
+    if (inputs[0] == inputs[1] && inputs[1] == inputs[2]) {
+        cur = ggml_repeat(ctx0, ggml_reshape_3d(ctx0, inputs[0], n_embd, n_tokens, 1), ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, n_tokens, 3));
+    } else {
+        cur = ggml_concat(ctx0, ggml_concat(ctx0, inputs[0], inputs[1], 2), inputs[2], 2);
+    }
+    ggml_tensor * message = ggml_view_3d(ctx0, messages, 3, n_embd, n_tokens, messages->nb[1], messages->nb[2], LOOP_CTRL_Q*messages->nb[0]);
+    message = ggml_cont(ctx0, ggml_permute(ctx0, message, 2, 0, 1, 3));
+
+    // [norm(cur); norm(message)] per controller and token: [2*n_embd, n_tokens, 3]
+    ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_4d(ctx0, cur, n_embd, 1, n_tokens, 3), ggml_reshape_4d(ctx0, message, n_embd, 1, n_tokens, 3), 1);
+    gate = ggml_reshape_3d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens, 3);
+    gate = ggml_mul_mat(ctx0, loop.qkv_down, gate);
+
+    // [gain; forget] per controller and token: [2*n_embd, n_tokens, 3]
+    ggml_tensor * gf = ggml_tanh(ctx0, ggml_mul_mat(ctx0, loop.qkv_gain_forget, gate));
+    ggml_tensor * gain   = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], 0);
+    ggml_tensor * forget = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], n_embd*ggml_element_size(gf));
+
+    return ggml_add(ctx0, ggml_sub(ctx0, cur, ggml_mul(ctx0, forget, cur)), ggml_mul(ctx0, gain, message));
+}
+
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
     recr = inp->get_recr();
@@ -318,8 +343,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
     }
 
-    if (messages) {
+    if (messages && loop->qkv_down && !getenv("LLAMA_QKV_CTRL_SERIAL")) {
         // the messages make the Q, K and V inputs of a SWA layer differ
+        ggml_tensor * out = control_qkv(inputs, messages, *loop);
+        for (int j = 0; j < 3; ++j) {
+            inputs[j] = ggml_view_2d(ctx0, out, n_embd, n_tokens, out->nb[1], j*out->nb[2]);
+        }
+    } else if (messages) {
         for (int j = 0; j < 3; ++j) {
             inputs[j] = control(inputs[j], message(LOOP_CTRL_Q + j), *loop, LOOP_CTRL_Q + j);
         }

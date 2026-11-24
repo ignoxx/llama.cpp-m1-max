@@ -1104,8 +1104,14 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs after the weights are loaded: derive weights from the loaded ones (see concat_weights)
+    virtual void post_load_data() {}
+
 protected:
     llama_model_params params;
+
+    // a new weight with the data of srcs back to back, in the buffer type of srcs[0]; the model owns its buffer
+    ggml_tensor * concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name);
 
     struct impl;
     std::unique_ptr<impl> pimpl;

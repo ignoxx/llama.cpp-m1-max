@@ -3685,6 +3685,41 @@ static void ggml_compute_forward_swiglu_oai(
     }
 }
 
+// ggml_compute_forward_situ (split, f32)
+
+static void ggml_compute_forward_situ(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src1 && src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_1(src0) && ggml_is_contiguous_1(src1) && ggml_is_contiguous_1(dst));
+
+    const int nc = src0->ne[0];
+    const int nr = ggml_nrows(src0);
+
+    const float beta = ggml_get_op_params_f32(dst, 2);
+    const float lb   = ggml_get_op_params_f32(dst, 3);
+
+    const int dr  = (nr + params->nth - 1)/params->nth;
+    const int ir0 = dr*params->ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    for (int i1 = ir0; i1 < ir1; i1++) {
+        const float * x = (const float *) ((const char *) src0->data + i1*src0->nb[1]);
+        const float * y = (const float *) ((const char *) src1->data + i1*src1->nb[1]);
+        float       * d = (float       *) ((char       *) dst->data  + i1*dst->nb[1]);
+
+        for (int k = 0; k < nc; k++) {
+            const float act = (beta*tanhf((1.0f/beta)*x[k]))*(1.0f/(1.0f + expf(-x[k])));
+            const float up  = lb > 0.0f ? lb*tanhf((1.0f/lb)*y[k]) : y[k];
+            d[k] = act*up;
+        }
+    }
+}
+
 // ggml_compute_forward_swiglu_clamp
 
 static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * params, ggml_tensor * dst) {
@@ -10647,6 +10682,10 @@ void ggml_compute_forward_glu(
         case GGML_GLU_OP_SWIGLU_CLAMP:
             {
                 ggml_compute_forward_swiglu_clamp(params, dst);
+            } break;
+        case GGML_GLU_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, dst);
             } break;
         default:
             {

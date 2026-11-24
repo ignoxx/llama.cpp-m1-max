@@ -69,6 +69,23 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2_loop::post_load_data() {
+    const int64_t n_embd = hparams.n_embd;
+    const int64_t rank   = gate_rank;
+
+    for (uint32_t il = core_start; il < core_end; ++il) {
+        auto & l = loop_layers[il - core_start];
+        const auto & d = l.ctrl_down;
+        const auto & g = l.ctrl_gain;
+        const auto & f = l.ctrl_forget;
+
+        l.qkv_down = concat_weights({ d[LOOP_CTRL_Q], d[LOOP_CTRL_K], d[LOOP_CTRL_V] }, { 2*n_embd, rank, 3 },
+                format("blk.%u.loop_qkv_ctrl_down", il).c_str());
+        l.qkv_gain_forget = concat_weights({ g[LOOP_CTRL_Q], f[LOOP_CTRL_Q], g[LOOP_CTRL_K], f[LOOP_CTRL_K], g[LOOP_CTRL_V], f[LOOP_CTRL_V] },
+                { rank, 2*n_embd, 3 }, format("blk.%u.loop_qkv_ctrl_gain_forget", il).c_str());
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

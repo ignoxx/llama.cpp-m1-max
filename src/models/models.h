@@ -2548,11 +2548,17 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+
+        // the Q, K and V controllers stacked for one batched pass (post_load_data): [2*n_embd, rank, 3] and [rank, 2*n_embd, 3],
+        // the second with the gain and forget rows of each controller back to back
+        ggml_tensor * qkv_down        = nullptr;
+        ggml_tensor * qkv_gain_forget = nullptr;
     };
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
+        ggml_tensor * control_qkv(ggml_tensor * const inputs[3], ggml_tensor * messages, const loop_layer & loop);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2598,6 +2604,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;

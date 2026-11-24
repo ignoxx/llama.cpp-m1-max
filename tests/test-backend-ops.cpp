@@ -2395,6 +2395,42 @@ struct test_glu_split : public test_case {
     }
 };
 
+// GGML_GLU_OP_SITU, split only, f32
+struct test_situ : public test_case {
+    const std::array<int64_t, 4> ne_a;
+    float beta;
+    float lb;
+
+    std::string vars() override {
+        return VARS_TO_STR3(ne_a, beta, lb);
+    }
+
+    test_situ(std::array<int64_t, 4> ne_a = {1152, 8, 3, 1}, float beta = 8.0f, float lb = 8.0f)
+        : ne_a(ne_a), beta(beta), lb(lb) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // a and b are the two halves of one gate_up row, as in the MoE graph
+        auto ne = ne_a; ne[0] *= 2;
+        ggml_tensor * gu = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne.data());
+        ggml_set_param(gu);
+        ggml_set_name(gu, "gate_up");
+
+        ggml_tensor * a = ggml_view_4d(ctx, gu, ne_a[0], ne_a[1], ne_a[2], ne_a[3], gu->nb[1], gu->nb[2], gu->nb[3], 0);
+        ggml_tensor * b = ggml_view_4d(ctx, gu, ne_a[0], ne_a[1], ne_a[2], ne_a[3], gu->nb[1], gu->nb[2], gu->nb[3], ne_a[0]*ggml_element_size(gu));
+
+        ggml_tensor * out = ggml_situ_split(ctx, a, b, beta, lb);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -40.f, 40.f);
+        }
+    }
+};
+
 struct test_swiglu_oai : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
@@ -11298,7 +11334,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (int op = 0; op < GGML_GLU_OP_COUNT; op++) {
-                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP) {
+                if (op == GGML_GLU_OP_SWIGLU_OAI || op == GGML_GLU_OP_SWIGLU_CLAMP || op == GGML_GLU_OP_SITU) {
                     continue;
                 }
 
@@ -11321,6 +11357,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 }
             }
         }
+    }
+
+    for (float lb : {0.0f, 3.0f}) {
+        test_cases.emplace_back(new test_situ({1152, 8, 1, 1}, 2.5f, lb));
+        test_cases.emplace_back(new test_situ({1152, 8, 5, 1}, 2.5f, lb));
+        test_cases.emplace_back(new test_situ({7, 3, 2, 2}, 4.0f, lb));
     }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

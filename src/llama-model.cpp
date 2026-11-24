@@ -2327,7 +2327,54 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_data();
+
     return true;
+}
+
+ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name) {
+    GGML_ASSERT(!srcs.empty() && srcs[0]->buffer);
+
+    const ggml_type type = srcs[0]->type;
+
+    size_t nbytes = 0;
+    for (const ggml_tensor * src : srcs) {
+        GGML_ASSERT(src->type == type && ggml_is_contiguous(src));
+        nbytes += ggml_nbytes(src);
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+
+    ggml_tensor * dst = ggml_new_tensor_3d(ctx.get(), type, ne[0], ne[1], ne[2]);
+    GGML_ASSERT(ggml_nbytes(dst) == nbytes);
+    ggml_set_name(dst, name);
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(srcs[0]->buffer);
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        throw std::runtime_error(format("unable to allocate the %s buffer for %s", ggml_backend_buft_name(buft), name));
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> data;
+    size_t offs = 0;
+    for (const ggml_tensor * src : srcs) {
+        data.resize(ggml_nbytes(src));
+        ggml_backend_tensor_get(src, data.data(), 0, data.size());
+        ggml_backend_tensor_set(dst, data.data(), offs, data.size());
+        offs += data.size();
+    }
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    return dst;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

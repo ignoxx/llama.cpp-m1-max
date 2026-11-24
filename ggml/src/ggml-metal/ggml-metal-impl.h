@@ -864,6 +864,8 @@ typedef struct{
     int32_t  i10;
     float    alpha;
     float    limit;
+    float    inv_alpha; // 1/alpha and 1/limit, computed on the host so fused kernels match ggml_scale exactly
+    float    inv_limit;
 } ggml_metal_kargs_glu;
 
 typedef struct {
