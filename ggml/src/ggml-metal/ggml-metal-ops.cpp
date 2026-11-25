@@ -4522,13 +4522,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         const bool use_steel = kv_f16 && ne00 == 128 && ne20 == 128 && !has_bias && !has_scap &&
             (!has_indexed_bias || bias_n_keys < 0) && ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0 && !getenv("GGML_FA_STEEL_DISABLE");
 
-        const int nqptg = use_steel ? 32 : op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne00 == 128 && ne20 == 128 &&
+        const int steel_nsg = 8; // keep in sync with FA_STEEL_NSG (fa_f16.metal)
+        const int nqptg = use_steel ? 8*steel_nsg : op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne00 == 128 && ne20 == 128 &&
             !ggml_flash_attn_ext_has_indexed_bias(op) && !getenv("GGML_FA_Q16_DISABLE") ? 16 : OP_FLASH_ATTN_EXT_NQPSG;
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
 
         const int nqptg_blk = nqptg;
 
-        GGML_ASSERT(nqptg <= 32);
+        GGML_ASSERT(nqptg <= 64);
         GGML_ASSERT(nqptg  % 8  == 0);
         GGML_ASSERT(ncpsg  % 32 == 0);
 
@@ -4622,7 +4623,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         };
 
         // simdgroups per threadgroup (a.k.a. warps)
-        int32_t nsg = ne00 >= 512 ? 8 : 4;
+        int32_t nsg = use_steel ? steel_nsg : ne00 >= 512 ? 8 : 4;
 
         // steel: K^T tile [128][KB + 8] + V tile [KB][128 + 8] (halfs), also holds the Q staging - keep KB in sync with FA_STEEL_KB
         const int steel_kb = 16;

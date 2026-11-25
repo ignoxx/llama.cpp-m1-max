@@ -74,6 +74,10 @@ template [[host_name("kernel_flash_attn_ext_bf16_dk576_dv512")]] kernel flash_at
 #undef FA_TYPES_BF
 #undef FA_TYPES_F32
 
+#ifndef FA_STEEL_NSG
+#define FA_STEEL_NSG 8
+#endif
+
 // Prompt attention for an f16 K/V cache with 128-wide heads (the MLX steel / MFA work split, tuned on M1 Max).
 // Each simdgroup owns 8 query rows and walks all keys: Q and O stay in registers and the online softmax (exp2 domain)
 // runs on the simdgroup's own S fragments, so there is no cross-simdgroup reduction. Per step of KB keys the
@@ -99,7 +103,7 @@ kernel void kernel_flash_attn_ext_steel(
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort  tiisg[[thread_index_in_simdgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
-    constexpr short NSG = 4;
+    constexpr short NSG = FA_STEEL_NSG;
     constexpr short NQ  = 8*NSG;
     constexpr short DK8 = DK/8;
     constexpr short DV8 = DV/8;
@@ -201,8 +205,8 @@ kernel void kernel_flash_attn_ext_steel(
         for (short ib = 0; ib < C/KB; ++ib) {
             const int ik = ic0*C + ib*KB;
 
-            FOR_UNROLL (short t = 0; t < (KB*D8K)/NT; ++t) {
-                const short idx = t*NT + tiitg;
+            // (with more threads than 8-half pieces, the extra threads idle)
+            for (short idx = tiitg; idx < KB*D8K; idx += NT) {
                 const short kr  = idx/D8K;
                 const short kd  = (idx%D8K)*8;
 
@@ -215,8 +219,7 @@ kernel void kernel_flash_attn_ext_steel(
                 }
             }
 
-            FOR_UNROLL (short t = 0; t < (KB*D8V)/NT; ++t) {
-                const short idx = t*NT + tiitg;
+            for (short idx = tiitg; idx < KB*D8V; idx += NT) {
                 const short vr  = idx/D8V;
                 const short vd  = (idx%D8V)*8;
 
@@ -342,5 +345,9 @@ kernel void kernel_flash_attn_ext_steel(
 }
 
 #define FA_STEEL_KB 16
+// simdgroups per threadgroup (8 query rows each); keep in sync with steel_nsg in ggml-metal-ops.cpp
+#ifndef FA_STEEL_NSG
+#define FA_STEEL_NSG 8
+#endif
 
 template [[host_name("kernel_flash_attn_ext_f16_dk128_dv128_steel")]] kernel decltype(kernel_flash_attn_ext_steel<128, 128, 64, FA_STEEL_KB>) kernel_flash_attn_ext_steel<128, 128, 64, FA_STEEL_KB>;
