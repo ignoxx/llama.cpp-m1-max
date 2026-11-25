@@ -355,6 +355,15 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
     gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
 
+    if (ctrl == LOOP_CTRL_FFN && loop.ffn_gain_forget && !getenv("LLAMA_GATE_MIX_DISABLE")) {
+        // the gain and forget projections in one mat-mul, the tanh and the mix in one op
+        ggml_tensor * gf = build_lora_mm(loop.ffn_gain_forget, gate);
+        ggml_tensor * gain   = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 1, gf->nb[1], gf->nb[1]*n_tokens, 0);
+        ggml_tensor * forget = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 1, gf->nb[1], gf->nb[1]*n_tokens, n_embd*ggml_element_size(gf));
+        return ggml_reshape_2d(ctx0, ggml_gate_mix(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, n_tokens, 1), ggml_reshape_3d(ctx0, message, n_embd, n_tokens, 1),
+                gain, forget), n_embd, n_tokens);
+    }
+
     ggml_tensor * gain   = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl],   gate));
     ggml_tensor * forget = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_forget[ctrl], gate));
 
@@ -379,7 +388,13 @@ ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * const input
     gate = ggml_mul_mat(ctx0, loop.qkv_down, gate);
 
     // [gain; forget] per controller and token: [2*n_embd, n_tokens, 3]
-    ggml_tensor * gf = ggml_tanh(ctx0, ggml_mul_mat(ctx0, loop.qkv_gain_forget, gate));
+    ggml_tensor * gf = ggml_mul_mat(ctx0, loop.qkv_gain_forget, gate);
+    if (!getenv("LLAMA_GATE_MIX_DISABLE")) {
+        ggml_tensor * gain   = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], 0);
+        ggml_tensor * forget = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], n_embd*ggml_element_size(gf));
+        return ggml_gate_mix(ctx0, cur, message, gain, forget);
+    }
+    gf = ggml_tanh(ctx0, gf);
     ggml_tensor * gain   = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], 0);
     ggml_tensor * forget = ggml_view_3d(ctx0, gf, n_embd, n_tokens, 3, gf->nb[1], gf->nb[2], n_embd*ggml_element_size(gf));
 

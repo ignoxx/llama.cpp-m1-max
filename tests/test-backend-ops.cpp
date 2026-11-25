@@ -2429,6 +2429,28 @@ struct test_l2_norm_clip : public test_case {
     }
 };
 
+// GGML_OP_GATE_MIX, g and f as halves of one [2*n, ...] tensor as in the graph
+struct test_gate_mix : public test_case {
+    const std::array<int64_t, 3> ne;
+
+    std::string vars() override {
+        return VARS_TO_STR1(ne);
+    }
+
+    test_gate_mix(std::array<int64_t, 3> ne = {2304, 1, 3}) : ne(ne) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_tensor * msg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_tensor * gf  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2]);
+        ggml_tensor * g = ggml_view_3d(ctx, gf, ne[0], ne[1], ne[2], gf->nb[1], gf->nb[2], 0);
+        ggml_tensor * f = ggml_view_3d(ctx, gf, ne[0], ne[1], ne[2], gf->nb[1], gf->nb[2], ne[0]*ggml_element_size(gf));
+        ggml_tensor * out = ggml_gate_mix(ctx, cur, msg, g, f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV_STEP
 struct test_ssm_conv_step : public test_case {
     const int64_t n;
@@ -11449,6 +11471,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+
+    test_cases.emplace_back(new test_gate_mix({2304, 1, 1}));
+    test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
+    test_cases.emplace_back(new test_gate_mix({100, 7, 3}));
 
     for (int64_t n_seqs : {1, 3}) {
         test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs));

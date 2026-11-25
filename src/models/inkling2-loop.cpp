@@ -83,6 +83,8 @@ void llama_model_inkling2_loop::post_load_data() {
 
         l.qkv_down = concat_weights({ d[LOOP_CTRL_Q], d[LOOP_CTRL_K], d[LOOP_CTRL_V] }, { 2*n_embd, rank, 3 },
                 format("blk.%u.loop_qkv_ctrl_down", il).c_str());
+        l.ffn_gain_forget = concat_weights({ g[LOOP_CTRL_FFN], f[LOOP_CTRL_FFN] }, { rank, 2*n_embd, 1 },
+                format("blk.%u.loop_ffn_ctrl_gain_forget", il).c_str());
         l.qkv_gain_forget = concat_weights({ g[LOOP_CTRL_Q], f[LOOP_CTRL_Q], g[LOOP_CTRL_K], f[LOOP_CTRL_K], g[LOOP_CTRL_V], f[LOOP_CTRL_V] },
                 { rank, 2*n_embd, 3 }, format("blk.%u.loop_qkv_ctrl_gain_forget", il).c_str());
     }

@@ -10108,6 +10108,36 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// ggml_compute_forward_gate_mix
+
+void ggml_compute_forward_gate_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cur = dst->src[0];
+    const ggml_tensor * msg = dst->src[1];
+    const ggml_tensor * g   = dst->src[2];
+    const ggml_tensor * f   = dst->src[3];
+
+    const int64_t n  = cur->ne[0];
+    const int64_t nr = cur->ne[1]*cur->ne[2];
+
+    for (int64_t r = params->ith; r < nr; r += params->nth) {
+        const int64_t i1 = r % cur->ne[1];
+        const int64_t i2 = r / cur->ne[1];
+        auto row = [&](const ggml_tensor * t) { return (const float *) ((const char *) t->data + i1*t->nb[1] + i2*t->nb[2]); };
+        const float * c = row(cur);
+        const float * m = row(msg);
+        const float * gr = row(g);
+        const float * fr = row(f);
+        float * d = (float *) ((char *) dst->data + i1*dst->nb[1] + i2*dst->nb[2]);
+        for (int64_t i = 0; i < n; ++i) {
+            const float tf = tanhf(fr[i]);
+            const float tg = tanhf(gr[i]);
+            d[i] = (c[i] - tf*c[i]) + tg*m[i];
+        }
+    }
+}
+
 // ggml_compute_forward_ssm_conv_step
 
 void ggml_compute_forward_ssm_conv_step(

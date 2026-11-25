@@ -2563,6 +2563,7 @@ struct llama_model_inkling2 : public llama_model_base {
         // the second with the gain and forget rows of each controller back to back
         ggml_tensor * qkv_down        = nullptr;
         ggml_tensor * qkv_gain_forget = nullptr;
+        ggml_tensor * ffn_gain_forget = nullptr; // [rank, 2*n_embd]: the gain then the forget rows of the FFN controller
     };
 
     struct graph : public llm_graph_context {

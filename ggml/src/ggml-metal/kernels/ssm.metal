@@ -598,3 +598,30 @@ kernel void kernel_ssm_conv_step_f32(
     }
     st[n - 2] = x;
 }
+
+// see ggml_gate_mix: one threadgroup per row
+kernel void kernel_gate_mix_f32(
+        constant ggml_metal_kargs_gate_mix & args,
+        device const char * cur,
+        device const char * msg,
+        device const char * g,
+        device const char * f,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int i1 = tgpig.x;
+    const int i2 = tgpig.y;
+
+    device const float * c  = (device const float *) (cur + i1*args.nb1[0] + i2*args.nb2[0]);
+    device const float * m  = (device const float *) (msg + i1*args.nb1[1] + i2*args.nb2[1]);
+    device const float * gr = (device const float *) (g   + i1*args.nb1[2] + i2*args.nb2[2]);
+    device const float * fr = (device const float *) (f   + i1*args.nb1[3] + i2*args.nb2[3]);
+    device       float * d  = (device       float *) (dst + i1*args.nb1[4] + i2*args.nb2[4]);
+
+    for (int i = tpitg.x; i < args.ne0; i += ntg.x) {
+        const float tf = precise::tanh(fr[i]);
+        const float tg = precise::tanh(gr[i]);
+        d[i] = (c[i] - tf*c[i]) + tg*m[i];
+    }
+}

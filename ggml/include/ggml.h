@@ -437,6 +437,7 @@ extern "C" {
 
         GGML_OP_DEPTH_MIX,
         GGML_OP_SSM_CONV_STEP,
+        GGML_OP_GATE_MIX,
 
         GGML_OP_COUNT,
     };
@@ -2332,6 +2333,14 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+    // gated mix: cur - tanh(f)*cur + tanh(g)*msg, all [ne0, ne1, ne2] with contiguous rows (any row strides)
+    GGML_API struct ggml_tensor * ggml_gate_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * f);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]

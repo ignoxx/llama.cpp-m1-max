@@ -1121,9 +1121,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "DEPTH_MIX",
     "SSM_CONV_STEP",
+    "GATE_MIX",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1241,9 +1242,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "depth_mix(x)",
     "ssm_conv_step(x)",
+    "gate_mix(x)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5687,6 +5689,31 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_gate_mix
+
+struct ggml_tensor * ggml_gate_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * f) {
+    struct ggml_tensor * srcs[4] = { cur, msg, g, f };
+    for (int i = 0; i < 4; ++i) {
+        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && srcs[i]->nb[0] == sizeof(float) && ggml_are_same_shape(srcs[i], cur));
+    }
+    GGML_ASSERT(cur->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1], cur->ne[2]);
+
+    result->op     = GGML_OP_GATE_MIX;
+    result->src[0] = cur;
+    result->src[1] = msg;
+    result->src[2] = g;
+    result->src[3] = f;
 
     return result;
 }
