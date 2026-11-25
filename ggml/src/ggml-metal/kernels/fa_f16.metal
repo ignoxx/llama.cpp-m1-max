@@ -110,8 +110,8 @@ kernel void kernel_flash_attn_ext_steel(
     constexpr short KB8 = KB/8;
 
     // shared memory: K^T as [DK][LDK], V as [KB][LDV] (padded against bank conflicts), Q staging aliases K
-    constexpr short LDK = KB + 8;
-    constexpr short LDV = DV + 8;
+    constexpr short LDK = KB + 2;
+    constexpr short LDV = DV + 4;
 
     threadgroup half * sk = shmem_f16;
     threadgroup half * sv = shmem_f16 + DK*LDK;

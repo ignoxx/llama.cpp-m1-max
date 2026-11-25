@@ -4627,7 +4627,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         // steel: K^T tile [128][KB + 8] + V tile [KB][128 + 8] (halfs), also holds the Q staging - keep KB in sync with FA_STEEL_KB
         const int steel_kb = 16;
-        const size_t smem = use_steel ? std::max<size_t>(GGML_PAD((ne00*(steel_kb + 8) + steel_kb*(ne20 + 8))*sizeof(ggml_fp16_t), 16), nqptg*ne00*sizeof(ggml_fp16_t)) : fa_smem(nsg);
+        const size_t smem = use_steel ? std::max<size_t>(GGML_PAD((ne00*(steel_kb + 2) + steel_kb*(ne20 + 4))*sizeof(ggml_fp16_t), 16), nqptg*ne00*sizeof(ggml_fp16_t)) : fa_smem(nsg);
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
