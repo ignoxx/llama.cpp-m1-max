@@ -73,6 +73,11 @@ int ggml_metal_op_dsv4_hc           (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_soft_max          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_depth_mix         (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_ane_mm            (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_ane_wait          (ggml_metal_op_t ctx, int idx);
+
+// before encoding a graph: build the ANE programs of its ANE_MM nodes and assign their event values
+void ggml_metal_ane_prepare(ggml_metal_device_t dev, struct ggml_cgraph * gf, void ** event, uint64_t * value);
 int ggml_metal_op_ssm_conv_step     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gate_mix          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rel_bias_table    (ggml_metal_op_t ctx, int idx);

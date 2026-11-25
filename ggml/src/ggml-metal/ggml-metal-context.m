@@ -1,4 +1,5 @@
 #import "ggml-metal-context.h"
+#import "ggml-metal-ane.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -58,6 +59,10 @@ struct ggml_metal {
     int cb_start[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
 
     struct ggml_cgraph * gf;
+
+    // ANE_MM nodes: the shared event ordering the ANE runs in the command stream and its last assigned value
+    void *   ane_event;
+    uint64_t ane_value;
 
     // the callback given to the thread pool
     void (^encode_async)(size_t ith);
@@ -194,6 +199,10 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->ane_event) {
+        ggml_metal_ane_event_free(ctx->ane_event);
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -489,6 +498,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
+
+    ggml_metal_ane_prepare(ctx->dev, gf, &ctx->ane_event, &ctx->ane_value);
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
     // the first n_main nodes are encoded and submitted for processing directly by the calling thread

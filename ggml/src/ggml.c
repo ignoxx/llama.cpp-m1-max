@@ -1125,9 +1125,11 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "REL_BIAS_TABLE",
     "SSM_CONV_DYN",
     "SSM_CONV_SPLIT",
+    "ANE_MM",
+    "ANE_WAIT",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1249,9 +1251,11 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rel_bias_table(x)",
     "ssm_conv_dyn(x)",
     "ssm_conv_split(x)",
+    "ane_mm(x)",
+    "ane_wait(x)",
 };
 
-static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
+static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5853,6 +5857,63 @@ struct ggml_tensor * ggml_ssm_conv_step(
     result->src[1] = cur;
     result->src[2] = c;
     result->src[3] = residual;
+
+    return result;
+}
+
+// ggml_ane_mm
+
+struct ggml_tensor * ggml_ane_mm(
+        struct ggml_context * ctx,
+        struct ggml_tensor ** x,
+        int                   n_x,
+        struct ggml_tensor ** w,
+        const int           * w_in,
+        int                   n_w,
+        int                   n_ane) {
+    GGML_ASSERT(n_x >= 1 && n_x <= GGML_ANE_MAX_X && n_w >= 1 && n_w <= GGML_ANE_MAX_W && n_ane > 0);
+
+    int64_t n_total = 0;
+    for (int j = 0; j < n_w; ++j) {
+        GGML_ASSERT(w_in[j] >= 0 && w_in[j] < n_x);
+        GGML_ASSERT(ggml_is_matrix(w[j]) && ggml_is_contiguous(w[j]) && w[j]->ne[0] == x[w_in[j]]->ne[0]);
+        n_total += w[j]->ne[1];
+    }
+    for (int i = 0; i < n_x; ++i) {
+        GGML_ASSERT(x[i]->type == GGML_TYPE_F32 && ggml_is_matrix(x[i]) && x[i]->nb[0] == sizeof(float) && x[i]->ne[1] >= n_ane);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_total, n_ane);
+
+    // op params: n_x, n_w, n_ane, w_in[GGML_ANE_MAX_W]; the backend keeps its per-node state after them
+    int32_t params[3 + GGML_ANE_MAX_W] = { n_x, n_w, n_ane };
+    for (int j = 0; j < n_w; ++j) {
+        params[3 + j] = w_in[j];
+    }
+    ggml_set_op_params(result, params, sizeof(params));
+
+    result->op = GGML_OP_ANE_MM;
+    for (int i = 0; i < n_x; ++i) {
+        result->src[i] = x[i];
+    }
+    for (int j = 0; j < n_w; ++j) {
+        result->src[GGML_ANE_MAX_X + j] = w[j];
+    }
+
+    return result;
+}
+
+// ggml_ane_wait
+
+struct ggml_tensor * ggml_ane_wait(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(a->op == GGML_OP_ANE_MM);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, a);
+
+    result->op     = GGML_OP_ANE_WAIT;
+    result->src[0] = a;
 
     return result;
 }

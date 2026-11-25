@@ -1008,3 +1008,33 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// one threadgroup per token row: F32 row -> fp16 row of the ANE input surface
+kernel void kernel_ane_stage(
+        constant ggml_metal_kargs_ane_stage & args,
+        device const char * src,
+        device       half * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    device const float4 * s = (device const float4 *) (src + (uint64_t) tgpig*args.nb1);
+    device       half4  * d = (device       half4  *) (dst + (uint64_t) tgpig*args.k);
+    for (int i = tpitg; i < args.k/4; i += ntg) {
+        d[i] = (half4) s[i];
+    }
+}
+
+// one threadgroup per token row: fp16 row of an ANE output surface -> columns of the F32 result
+kernel void kernel_ane_unstage(
+        constant ggml_metal_kargs_ane_unstage & args,
+        device const half  * src,
+        device       float * dst,
+        uint   tgpig[[threadgroup_position_in_grid]],
+        ushort tpitg[[thread_position_in_threadgroup]],
+        ushort ntg  [[threads_per_threadgroup]]) {
+    device const half4  * s = (device const half4  *) (src + (uint64_t) tgpig*args.n);
+    device       float4 * d = (device       float4 *) (dst + (uint64_t) tgpig*args.n_total + args.off);
+    for (int i = tpitg; i < args.n/4; i += ntg) {
+        d[i] = (float4) s[i];
+    }
+}

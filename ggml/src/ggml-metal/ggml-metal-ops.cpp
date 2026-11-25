@@ -1,4 +1,11 @@
 #include "ggml-metal-ops.h"
+#include "ggml-metal-ane.h"
+
+#include <vector>
+
+#include <mutex>
+
+#include <map>
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -44,6 +51,7 @@ struct ggml_metal_op {
         int  debug_graph) {
         this->dev             = dev;
         this->lib             = ggml_metal_device_get_library(dev);
+        this->cmd_buf         = cmd_buf;
         this->enc             = ggml_metal_encoder_init(cmd_buf, use_concurrency);
         this->mem_ranges      = ggml_mem_ranges_init(debug_graph);
         this->finfo           = finfo;
@@ -65,6 +73,8 @@ struct ggml_metal_op {
             }
         }
     }
+
+    ggml_metal_cmd_buf_t cmd_buf; // the command buffer of enc (ANE ops encode events on it between encoders)
 
     ~ggml_metal_op() {
         ggml_metal_encoder_end_encoding(this->enc);
@@ -366,6 +376,14 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_DEPTH_MIX:
             {
                 n_fuse = ggml_metal_op_depth_mix(ctx, idx);
+            } break;
+        case GGML_OP_ANE_MM:
+            {
+                n_fuse = ggml_metal_op_ane_mm(ctx, idx);
+            } break;
+        case GGML_OP_ANE_WAIT:
+            {
+                n_fuse = ggml_metal_op_ane_wait(ctx, idx);
             } break;
         case GGML_OP_SSM_CONV_STEP:
             {
@@ -2023,6 +2041,182 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3] ? op->src[3] : op), 5);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (c->ne[1] + nth - 1)/nth, past->ne[2], 1, nth, 1, 1);
+
+    return 1;
+}
+
+// per-node backend state of an ANE_MM, kept in its op params after the graph-level params (see ggml_ane_mm)
+struct ggml_metal_ane_node {
+    ggml_metal_ane_prog_t prog;
+    void *                event;
+    uint64_t              value; // the GPU signals value when the inputs are staged, the ANE signals value + 1 when done
+};
+
+static constexpr size_t GGML_METAL_ANE_NODE_OFFS = (3 + GGML_ANE_MAX_W)*sizeof(int32_t);
+static_assert(GGML_METAL_ANE_NODE_OFFS + sizeof(ggml_metal_ane_node) <= GGML_MAX_OP_PARAMS, "ANE node state does not fit the op params");
+
+static ggml_metal_ane_node ggml_metal_ane_node_get(const ggml_tensor * op) {
+    ggml_metal_ane_node res;
+    memcpy(&res, (const char *) op->op_params + GGML_METAL_ANE_NODE_OFFS, sizeof(res));
+    return res;
+}
+
+// a program per (weights, token count), compiled on first use and kept for the process lifetime (the ANE keeps its own
+// fp16 copy of the weights; a process can load at most ~119 programs)
+static ggml_metal_ane_prog_t ggml_metal_ane_prog_get(ggml_metal_device_t dev, const ggml_tensor * op) {
+    static std::mutex mtx;
+    static std::map<std::vector<const void *>, ggml_metal_ane_prog_t> progs;
+
+    const int n_x   = op->op_params[0];
+    const int n_w   = op->op_params[1];
+    const int n_ane = op->op_params[2];
+    const int * w_in = op->op_params + 3;
+
+    std::vector<const void *> key = { (const void *) (intptr_t) n_ane, (const void *) (intptr_t) n_x };
+    for (int j = 0; j < n_w; ++j) {
+        key.push_back(op->src[GGML_ANE_MAX_X + j]->data);
+        key.push_back((const void *) (intptr_t) w_in[j]);
+    }
+
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = progs.find(key);
+    if (it != progs.end()) {
+        return it->second;
+    }
+
+    const int64_t t_start = ggml_time_us();
+
+    int k[GGML_ANE_MAX_X];
+    for (int i = 0; i < n_x; ++i) {
+        k[i] = op->src[i]->ne[0];
+    }
+
+    int n[GGML_ANE_MAX_W];
+    std::vector<std::vector<ggml_fp16_t>> w16(n_w);
+    const uint16_t * wp[GGML_ANE_MAX_W];
+    for (int j = 0; j < n_w; ++j) {
+        const ggml_tensor * w = op->src[GGML_ANE_MAX_X + j];
+        n[j] = w->ne[1];
+        const int64_t nel = ggml_nelements(w);
+        w16[j].resize(nel);
+        std::vector<uint8_t> raw(ggml_nbytes(w));
+        ggml_backend_tensor_get(w, raw.data(), 0, raw.size());
+        if (w->type == GGML_TYPE_F16) {
+            memcpy(w16[j].data(), raw.data(), raw.size());
+        } else {
+            std::vector<float> f(nel);
+            if (w->type == GGML_TYPE_F32) {
+                memcpy(f.data(), raw.data(), raw.size());
+            } else {
+                ggml_get_type_traits(w->type)->to_float(raw.data(), f.data(), nel);
+            }
+            ggml_fp32_to_fp16_row(f.data(), w16[j].data(), nel);
+        }
+        wp[j] = (const uint16_t *) w16[j].data();
+    }
+
+    ggml_metal_ane_prog_t prog = ggml_metal_ane_prog_init(ggml_metal_device_get_obj(dev), n_ane, n_x, k, n_w, n, w_in, wp);
+    GGML_ASSERT(prog && "failed to build an ANE program");
+
+    GGML_LOG_DEBUG("%s: ANE program %d (%d tokens, %d weights) ready in %.0f ms\n", __func__,
+            ggml_metal_ane_n_loaded(), n_ane, n_w, (ggml_time_us() - t_start)/1e3);
+
+    progs[key] = prog;
+    return prog;
+}
+
+void ggml_metal_ane_prepare(ggml_metal_device_t dev, ggml_cgraph * gf, void ** event, uint64_t * value) {
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        ggml_tensor * node = gf->nodes[i];
+        if (node->op != GGML_OP_ANE_MM) {
+            continue;
+        }
+        if (!*event) {
+            *event = ggml_metal_ane_event_new(ggml_metal_device_get_obj(dev));
+        }
+        ggml_metal_ane_node st = { ggml_metal_ane_prog_get(dev, node), *event, *value + 1 };
+        *value += 2;
+        memcpy((char *) node->op_params + GGML_METAL_ANE_NODE_OFFS, &st, sizeof(st));
+    }
+    if (ggml_metal_ane_failed()) {
+        GGML_ABORT("an ANE run failed or timed out in the previous graph");
+    }
+}
+
+// end the current encoder, encode a cross-engine step on the command buffer, start a new encoder
+template <typename F>
+static void ggml_metal_op_between_encoders(ggml_metal_op_t ctx, F && f) {
+    ggml_metal_encoder_end_encoding(ctx->enc);
+    ggml_metal_encoder_free(ctx->enc);
+    f();
+    ctx->enc = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
+    ggml_mem_ranges_reset(ctx->mem_ranges);
+}
+
+int ggml_metal_op_ane_mm(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int n_x   = op->op_params[0];
+    const int n_ane = op->op_params[2];
+
+    const ggml_metal_ane_node st = ggml_metal_ane_node_get(op);
+    GGML_ASSERT(st.prog && st.event && "ANE node not prepared");
+
+    auto pipeline = ggml_metal_library_get_pipeline_ane_stage(lib);
+    for (int i = 0; i < n_x; ++i) {
+        const ggml_tensor * x = op->src[i];
+        ggml_metal_kargs_ane_stage args = { (int32_t) x->ne[0], x->nb[1] };
+        ggml_metal_buffer_id bid_in = { ggml_metal_ane_prog_in_buf(st.prog, i), 0 };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x), 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_in, 2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_ane, 1, 1, std::min<int>(256, x->ne[0]/4), 1, 1);
+    }
+
+    ggml_metal_op_between_encoders(ctx, [&] {
+        ggml_metal_ane_encode_run(ctx->cmd_buf, st.event, st.value, st.prog, 2000);
+    });
+
+    return 1;
+}
+
+int ggml_metal_op_ane_wait(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+    const ggml_tensor * a = op->src[0];
+
+    const int n_w   = a->op_params[1];
+    const int n_ane = a->op_params[2];
+
+    const ggml_metal_ane_node st = ggml_metal_ane_node_get(a);
+
+    ggml_metal_op_between_encoders(ctx, [&] {
+        ggml_metal_ane_encode_wait(ctx->cmd_buf, st.event, st.value);
+    });
+
+    ggml_metal_encoder_t enc = ctx->enc;
+    auto pipeline = ggml_metal_library_get_pipeline_ane_unstage(ctx->lib);
+
+    int32_t off = 0;
+    for (int j = 0; j < n_w; ++j) {
+        const int32_t n = a->src[GGML_ANE_MAX_X + j]->ne[1];
+        GGML_ASSERT(n % 4 == 0 && off % 4 == 0);
+        ggml_metal_kargs_ane_unstage args = { n, (int32_t) a->ne[0], off };
+        ggml_metal_buffer_id bid_out = { ggml_metal_ane_prog_out_buf(st.prog, j), 0 };
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_out, 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 2);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_ane, 1, 1, std::min<int>(256, n/4), 1, 1);
+        off += n;
+    }
 
     return 1;
 }

@@ -1892,6 +1892,11 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_depth_mix(params, tensor);
             } break;
+        case GGML_OP_ANE_MM:
+        case GGML_OP_ANE_WAIT:
+            {
+                GGML_ABORT("ANE ops run on the Metal backend only");
+            }
         case GGML_OP_SSM_CONV_STEP:
             {
                 ggml_compute_forward_ssm_conv_step(params, tensor);
@@ -2428,6 +2433,8 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_REL_BIAS_TABLE:
         case GGML_OP_SSM_CONV_DYN:
         case GGML_OP_SSM_CONV_SPLIT:
+        case GGML_OP_ANE_MM:
+        case GGML_OP_ANE_WAIT:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_NORM:

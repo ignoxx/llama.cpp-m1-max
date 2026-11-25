@@ -441,6 +441,8 @@ extern "C" {
         GGML_OP_REL_BIAS_TABLE,
         GGML_OP_SSM_CONV_DYN,
         GGML_OP_SSM_CONV_SPLIT,
+        GGML_OP_ANE_MM,
+        GGML_OP_ANE_WAIT,
 
         GGML_OP_COUNT,
     };
@@ -2345,6 +2347,28 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+#define GGML_ANE_MAX_X 3
+#define GGML_ANE_MAX_W 5
+
+    // projections of the first n_ane tokens on the Apple Neural Engine (Metal backend only):
+    //   result[off_j + n, t] = sum_k x[w_in[j]][k, t]*w[j][k, n],  t < n_ane,  off_j = N_0 + ... + N_{j-1}
+    // x[i] [K_i, >= n_ane] F32 with contiguous rows, w[j] [K, N_j] (F32, F16 or Q8_0), result F32 [sum N_j, n_ane].
+    // The ANE starts at this node; ggml_ane_wait(result) is where the GPU waits for it, so the GPU nodes placed between
+    // the two (expand this node into the graph before them) run concurrently with the ANE
+    GGML_API struct ggml_tensor * ggml_ane_mm(
+            struct ggml_context * ctx,
+            struct ggml_tensor ** x,
+            int                   n_x,
+            struct ggml_tensor ** w,
+            const int           * w_in,
+            int                   n_w,
+            int                   n_ane);
+
+    // the ANE result of a ggml_ane_mm, readable after this node (a view of a)
+    GGML_API struct ggml_tensor * ggml_ane_wait(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
 
     // causal depthwise conv of one sequence over [past; cur] without building the window:
     //   X[j, c] = j < d_conv - 1 ? past[j, c] : cur[c, j - (d_conv - 1)],  y[c, t] = sum_k X[t + k, c]*(c_w[k, c] + taps[k, h(c), t])

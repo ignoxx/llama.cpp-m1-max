@@ -1,4 +1,5 @@
 #import "ggml-metal-device.h"
+#import "ggml-metal-ane.h"
 #import "ggml-metal-fusion.h"
 
 #import "ggml-impl.h"
@@ -1920,6 +1921,26 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return true;
         case GGML_OP_REL_BIAS_TABLE:
             return op->src[0]->ne[0] <= 32;
+        case GGML_OP_ANE_MM:
+            {
+                if (!ggml_metal_ane_available()) {
+                    return false;
+                }
+                for (int j = 0; j < op->op_params[1]; ++j) {
+                    const struct ggml_tensor * w = op->src[GGML_ANE_MAX_X + j];
+                    if (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_Q8_0) {
+                        return false;
+                    }
+                }
+                for (int i = 0; i < op->op_params[0]; ++i) {
+                    if (op->src[i]->ne[0] % 4 != 0) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        case GGML_OP_ANE_WAIT:
+            return true;
         case GGML_OP_DEPTH_MIX:
             return has_simdgroup_reduction && (op->src[2] == NULL || op->src[2]->ne[1] <= GGML_METAL_DEPTH_MIX_MAX_STATES);
         case GGML_OP_RWKV_WKV6:

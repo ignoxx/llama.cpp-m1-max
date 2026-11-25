@@ -978,6 +978,19 @@ typedef struct {
 
 #define GGML_METAL_DEPTH_MIX_MAX_STATES 16
 
+// ANE staging: rows [0, n_ane) of an F32 [k, *] tensor -> fp16 [n_ane, k] ANE input
+typedef struct {
+    int32_t  k;
+    uint64_t nb1;
+} ggml_metal_kargs_ane_stage;
+
+// ANE output fp16 [n_ane, n] -> columns [off, off + n) of the F32 [n_total, n_ane] result
+typedef struct {
+    int32_t n;
+    int32_t n_total;
+    int32_t off;
+} ggml_metal_kargs_ane_unstage;
+
 typedef struct {
     int32_t  n;        // taps
     int32_t  d_inner;

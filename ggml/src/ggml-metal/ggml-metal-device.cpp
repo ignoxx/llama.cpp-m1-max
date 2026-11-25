@@ -644,6 +644,22 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_step(gg
     return res;
 }
 
+static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_plain(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_stage(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_plain(lib, "kernel_ane_stage");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_unstage(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_plain(lib, "kernel_ane_unstage");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, int32_t n_state) {
     const char * base = "kernel_depth_mix_f32";
     char name[256];
