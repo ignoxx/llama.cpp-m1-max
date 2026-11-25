@@ -551,6 +551,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         inputs[1] = build_norm(inputs[1], layer.attn_k_inp_norm, nullptr, LLM_NORM_RMS, il);
         inputs[2] = build_norm(inputs[2], layer.attn_v_inp_norm, nullptr, LLM_NORM_RMS, il);
     }
+    // the input norms next to each other in the graph (one concurrent phase), then the projections (another)
+    for (int j = 0; j < 3; ++j) {
+        ggml_build_forward_expand(gf, inputs[j]);
+    }
 
     // self-attention
     {
