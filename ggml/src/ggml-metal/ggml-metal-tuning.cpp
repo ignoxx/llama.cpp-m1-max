@@ -258,6 +258,7 @@ constexpr fa_vec_entry_t fa_vec_tuned_table[] = {
     { { 7, GGML_TYPE_Q8_0, 96, 96, 3, 1 }, { 2, 4 } },
     { { 7, GGML_TYPE_Q8_0, 96, 96, 3, 3 }, { 2, 4 } },
     { { 7, GGML_TYPE_Q8_0, 128, 128, -1, 0 }, { 1, 4 } },
+    { { 7, GGML_TYPE_Q8_0, 128, 128, 3, 0 }, { 1, 8 } }, // M1 Max, 128K keys, one token: 2.64 -> 2.40 ms (NE=8)
     { { 7, GGML_TYPE_Q8_0, 128, 128, -1, 1 }, { 1, 4 } },
     { { 7, GGML_TYPE_Q8_0, 192, 192, -1, 0 }, { 1, 4 } },
     { { 7, GGML_TYPE_Q8_0, 192, 192, -1, 1 }, { 1, 4 } },

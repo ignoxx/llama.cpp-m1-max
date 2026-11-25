@@ -55,7 +55,7 @@ struct fa_vec_entry_t {
 // single source shared by the offline tuner and test-backend-ops.
 inline std::vector<int> fa_vec_legal_ne(int dk, int dv) {
     std::vector<int> r;
-    for (int ne : { 1, 2, 4 }) {
+    for (int ne : { 1, 2, 4, 8 }) {
         const int nl = 32 / ne;
         if ((dk / 4) % nl == 0 && (dv / 4) % nl == 0) {
             r.push_back(ne);
