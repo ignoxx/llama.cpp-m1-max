@@ -2582,6 +2582,9 @@ struct llama_model_inkling2 : public llama_model_base {
                 bool taps_rev = false,
                 ggml_tensor * residual = nullptr);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        // out[j] = w[j]*x[w_in[j]] ([N_j, n_tokens]); with LLAMA_ANE_TOKENS=n the first n tokens run on the Apple Neural
+        // Engine while the GPU does the rest, otherwise (or for small batches) plain build_lora_mm
+        void ane_proj(ggml_tensor * const * x, int n_x, ggml_tensor * const * w, const int * w_in, int n_w, ggml_tensor ** out);
 
     protected:
         // the helpers alone, a derived graph builds its own body

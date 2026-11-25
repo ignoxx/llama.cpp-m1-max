@@ -461,6 +461,42 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
+void llama_model_inkling2::graph::ane_proj(ggml_tensor * const * x, int n_x, ggml_tensor * const * w, const int * w_in, int n_w, ggml_tensor ** out) {
+    static const int n_ane = getenv("LLAMA_ANE_TOKENS") ? atoi(getenv("LLAMA_ANE_TOKENS")) : 0;
+
+    // the ANE takes plain weights only, and needs a GPU share worth overlapping
+    bool use_ane = n_ane > 0 && n_tokens >= n_ane + 64 && (!loras || loras->empty()) && n_w <= GGML_ANE_MAX_W;
+    for (int j = 0; use_ane && j < n_w; ++j) {
+        use_ane = !model.get_w_scale(w[j]) && build_hadamard_input(w[j], x[w_in[j]]) == x[w_in[j]] && w[j]->ne[1] % 4 == 0;
+    }
+    if (!use_ane) {
+        for (int j = 0; j < n_w; ++j) {
+            out[j] = build_lora_mm(w[j], x[w_in[j]]);
+        }
+        return;
+    }
+
+    // the inputs as given, also when they are the same tensor (SWA layers without messages): one program per layer for
+    // all loop passes keeps the program count low - the ANE evicts and reloads programs past ~50 loaded (M1 Max)
+    ggml_tensor * a = ggml_ane_mm(ctx0, const_cast<ggml_tensor **>(x), n_x, const_cast<ggml_tensor **>(w), w_in, n_w, n_ane);
+    ggml_build_forward_expand(gf, a);
+
+    ggml_tensor * g[GGML_ANE_MAX_W];
+    for (int j = 0; j < n_w; ++j) {
+        ggml_tensor * xj = x[w_in[j]];
+        g[j] = ggml_mul_mat(ctx0, w[j], ggml_view_2d(ctx0, xj, xj->ne[0], n_tokens - n_ane, xj->nb[1], n_ane*xj->nb[1]));
+        ggml_build_forward_expand(gf, g[j]);
+    }
+
+    ggml_tensor * aw = ggml_ane_wait(ctx0, a);
+    int64_t off = 0;
+    for (int j = 0; j < n_w; ++j) {
+        ggml_tensor * av = ggml_view_2d(ctx0, aw, w[j]->ne[1], n_ane, aw->nb[1], off*ggml_element_size(aw));
+        out[j] = ggml_concat(ctx0, av, g[j], 1);
+        off += w[j]->ne[1];
+    }
+}
+
 ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
@@ -520,7 +556,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        ggml_tensor * Qcur = build_lora_mm(layer.wq, inputs[0]);
+        // the dense input projections, split between the ANE and the GPU when enabled
+        ggml_tensor * proj[5];
+        {
+            ggml_tensor * const pw[5] = { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.wk, layer.wv };
+            const int pin[5] = { 0, 0, 0, 1, 2 };
+            ane_proj(inputs, 3, pw, pin, 5, proj);
+        }
+        ggml_tensor * Qcur = proj[0];
         // the dynamic taps in reverse lag order when post_load_data made the reversed projections
         const auto & rev = static_cast<const llama_model_inkling2 &>(model).conv_proj_rev;
         auto conv_proj = [&](ggml_tensor * proj) {
@@ -529,11 +572,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         };
         const bool taps_rev = !is_swa && rev.count(layer.attn_k_conv_proj) && rev.count(layer.attn_v_conv_proj);
 
-        ggml_tensor * Kcur = convolve(build_lora_mm(layer.wk, inputs[1]), layer.attn_k_conv,
+        ggml_tensor * Kcur = convolve(proj[3], layer.attn_k_conv,
                 is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_k_conv_proj), inputs[1]), state, history, recr, 0, taps_rev);
-        ggml_tensor * Vcur = convolve(build_lora_mm(layer.wv, inputs[2]), layer.attn_v_conv,
+        ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv,
                 is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_v_conv_proj), inputs[2]), state, history, recr, n_embd_k_gqa, taps_rev);
-        ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
+        ggml_tensor * Rcur = proj[2];
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
         Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
@@ -573,10 +616,17 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
-        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
+        cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, proj[1]));
         // the first layer of each block starts a new residual stream, the other layers add it here
         const bool block_start = ip % hparams.attn_res_block_size == 0;
-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, false,
+        {
+            ggml_tensor * const ow[1] = { layer.wo };
+            const int oin[1] = { 0 };
+            ggml_tensor * o;
+            ane_proj(&cur, 1, ow, oin, 1, &o);
+            cur = o;
+        }
+        cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, false,
                 block_start ? nullptr : inpSA);
         cb(cur, "attn_out", il);
     }

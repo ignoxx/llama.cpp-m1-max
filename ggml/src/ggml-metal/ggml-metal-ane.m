@@ -6,6 +6,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <stdatomic.h>
+#import <mach/mach_time.h>
 
 #include "ggml-impl.h"
 
@@ -13,7 +14,7 @@
 static Class g_desc, g_imm, g_req, g_aio;
 static atomic_int g_n_loaded;
 
-static const unsigned ANE_QOS = 21; // user-interactive
+static const unsigned ANE_QOS = 0x21; // user-interactive (0x15 default measured the same)
 
 bool ggml_metal_ane_available(void) {
     static int state = -1;
@@ -254,6 +255,58 @@ static dispatch_queue_t ane_queue(void) {
     return q;
 }
 
+// keep-warm: the ANE drops its clocks within milliseconds of idling (M1 Max: a 512-token layer program takes 3.3 ms
+// back to back but 9.3 ms after 10 ms idle), and the model calls it every few tens of ms. While ANE work is expected,
+// a tiny program runs on the same serial queue between the real runs (a real run waits behind at most one, ~0.2 ms)
+static const double ANE_WARM_MS = 50.0; // keep warm this long after the last real run or keep-warm request
+
+static atomic_bool     g_warm_running;
+static _Atomic double  g_warm_until; // ms (mach time)
+
+static double ane_now_ms(void) {
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) {
+        mach_timebase_info(&tb);
+    }
+    return (double) mach_absolute_time()*tb.numer/tb.denom/1e6;
+}
+
+static ggml_metal_ane_prog_t ane_tiny_prog(void) {
+    static ggml_metal_ane_prog_t prog;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const int k[1] = {256}, n[1] = {256}, in[1] = {0};
+        uint16_t * w = calloc(256*256, sizeof(uint16_t));
+        prog = ggml_metal_ane_prog_init(NULL, 64, 1, k, 1, n, in, (const uint16_t * const *) &w);
+        free(w);
+    });
+    return prog;
+}
+
+static void ane_warm_step(void) {
+    ggml_metal_ane_prog_t tiny = ane_tiny_prog();
+    if (!tiny || ane_now_ms() > atomic_load(&g_warm_until)) {
+        atomic_store(&g_warm_running, false);
+        return;
+    }
+    ggml_metal_ane_prog_eval(tiny);
+    dispatch_async(ane_queue(), ^{ ane_warm_step(); });
+}
+
+static void ane_keep_warm(void) {
+    if (getenv("GGML_ANE_NO_WARM")) {
+        return;
+    }
+    atomic_store(&g_warm_until, ane_now_ms() + ANE_WARM_MS);
+    if (!atomic_exchange(&g_warm_running, true)) {
+        dispatch_async(ane_queue(), ^{ ane_warm_step(); });
+    }
+}
+
+void ggml_metal_ane_warm(void) {
+    ane_keep_warm();
+}
+
 static MTLSharedEventListener * ane_listener(void) {
     static MTLSharedEventListener * l;
     static dispatch_once_t once;
@@ -272,7 +325,21 @@ static void ane_signal_at_least(id<MTLSharedEvent> ev, uint64_t value) {
     }
 }
 
-void ggml_metal_ane_encode_run(void * cmd_buf, void * event, uint64_t value, ggml_metal_ane_prog_t prog, int timeout_ms) {
+// the watchdog listens on its own queue: a stuck ANE call must not delay it
+static MTLSharedEventListener * ane_watchdog_listener(void) {
+    static MTLSharedEventListener * l;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        l = [[MTLSharedEventListener alloc] initWithDispatchQueue:dispatch_queue_create("ggml.metal.ane.watchdog", DISPATCH_QUEUE_SERIAL)];
+    });
+    return l;
+}
+
+void ggml_metal_ane_encode_run(void * cmd_buf, void * event, uint64_t value, ggml_metal_ane_prog_t prog, ggml_metal_ane_prog_t next, int timeout_ms) {
+    static int prefetch = -1;
+    if (prefetch < 0) {
+        prefetch = !getenv("GGML_ANE_NO_PREFETCH");
+    }
     id<MTLCommandBuffer> cb = (id<MTLCommandBuffer>) cmd_buf;
     id<MTLSharedEvent>   ev = (id<MTLSharedEvent>) event;
 
@@ -287,10 +354,15 @@ void ggml_metal_ane_encode_run(void * cmd_buf, void * event, uint64_t value, ggm
             atomic_store(&g_failed, true);
         }
         ane_signal_at_least(e, value + 1);
+        if (prefetch && next) {
+            ggml_metal_ane_prog_eval(next); // pre-run on stale inputs, see ggml_metal_ane_encode_run
+        } else {
+            ane_keep_warm();
+        }
     }];
 
-    // watchdog: counted from the GPU reaching value, on a separate queue so a stuck ANE call cannot block it
-    [ev notifyListener:ane_listener() atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
+    // watchdog: counted from the GPU reaching value
+    [ev notifyListener:ane_watchdog_listener() atValue:value block:^(id<MTLSharedEvent> e, uint64_t v) {
         GGML_UNUSED(v);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t) timeout_ms*NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
             if (e.signaledValue < value + 1) {

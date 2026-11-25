@@ -6,6 +6,8 @@
 #include <mutex>
 
 #include <map>
+#include <atomic>
+#include <thread>
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -2050,6 +2052,7 @@ struct ggml_metal_ane_node {
     ggml_metal_ane_prog_t prog;
     void *                event;
     uint64_t              value; // the GPU signals value when the inputs are staged, the ANE signals value + 1 when done
+    ggml_metal_ane_prog_t next;  // the program of the next ANE_MM in the graph (pre-run while the ANE is idle)
 };
 
 static constexpr size_t GGML_METAL_ANE_NODE_OFFS = (3 + GGML_ANE_MAX_W)*sizeof(int32_t);
@@ -2062,29 +2065,24 @@ static ggml_metal_ane_node ggml_metal_ane_node_get(const ggml_tensor * op) {
 }
 
 // a program per (weights, token count), compiled on first use and kept for the process lifetime (the ANE keeps its own
-// fp16 copy of the weights; a process can load at most ~119 programs)
-static ggml_metal_ane_prog_t ggml_metal_ane_prog_get(ggml_metal_device_t dev, const ggml_tensor * op) {
-    static std::mutex mtx;
-    static std::map<std::vector<const void *>, ggml_metal_ane_prog_t> progs;
+// fp16 copy of the weights; a process can load at most ~119 programs, and runs slow past ~50)
+using ggml_metal_ane_key = std::vector<const void *>;
 
+static ggml_metal_ane_key ggml_metal_ane_prog_key(const ggml_tensor * op) {
+    const int n_w = op->op_params[1];
+    ggml_metal_ane_key key = { (const void *) (intptr_t) op->op_params[2], (const void *) (intptr_t) op->op_params[0] };
+    for (int j = 0; j < n_w; ++j) {
+        key.push_back(op->src[GGML_ANE_MAX_X + j]->data);
+        key.push_back((const void *) (intptr_t) op->op_params[3 + j]);
+    }
+    return key;
+}
+
+static ggml_metal_ane_prog_t ggml_metal_ane_prog_build(ggml_metal_device_t dev, const ggml_tensor * op) {
     const int n_x   = op->op_params[0];
     const int n_w   = op->op_params[1];
     const int n_ane = op->op_params[2];
     const int * w_in = op->op_params + 3;
-
-    std::vector<const void *> key = { (const void *) (intptr_t) n_ane, (const void *) (intptr_t) n_x };
-    for (int j = 0; j < n_w; ++j) {
-        key.push_back(op->src[GGML_ANE_MAX_X + j]->data);
-        key.push_back((const void *) (intptr_t) w_in[j]);
-    }
-
-    std::lock_guard<std::mutex> lock(mtx);
-    auto it = progs.find(key);
-    if (it != progs.end()) {
-        return it->second;
-    }
-
-    const int64_t t_start = ggml_time_us();
 
     int k[GGML_ANE_MAX_X];
     for (int i = 0; i < n_x; ++i) {
@@ -2117,15 +2115,61 @@ static ggml_metal_ane_prog_t ggml_metal_ane_prog_get(ggml_metal_device_t dev, co
 
     ggml_metal_ane_prog_t prog = ggml_metal_ane_prog_init(ggml_metal_device_get_obj(dev), n_ane, n_x, k, n_w, n, w_in, wp);
     GGML_ASSERT(prog && "failed to build an ANE program");
-
-    GGML_LOG_DEBUG("%s: ANE program %d (%d tokens, %d weights) ready in %.0f ms\n", __func__,
-            ggml_metal_ane_n_loaded(), n_ane, n_w, (ggml_time_us() - t_start)/1e3);
-
-    progs[key] = prog;
     return prog;
 }
 
+// the programs of all ANE_MM nodes of gf, building the missing ones in parallel (~0.2 s each, CPU bound)
+static std::map<ggml_metal_ane_key, ggml_metal_ane_prog_t> & ggml_metal_ane_progs(ggml_metal_device_t dev, const ggml_cgraph * gf) {
+    static std::map<ggml_metal_ane_key, ggml_metal_ane_prog_t> progs;
+
+    std::vector<std::pair<ggml_metal_ane_key, const ggml_tensor *>> todo;
+    for (int i = 0; i < gf->n_nodes; ++i) {
+        const ggml_tensor * node = gf->nodes[i];
+        if (node->op != GGML_OP_ANE_MM) {
+            continue;
+        }
+        auto key = ggml_metal_ane_prog_key(node);
+        if (progs.find(key) == progs.end()) {
+            progs[key] = nullptr;
+            todo.emplace_back(std::move(key), node);
+        }
+    }
+    if (todo.empty()) {
+        return progs;
+    }
+
+    const int64_t t_start = ggml_time_us();
+    std::vector<ggml_metal_ane_prog_t> built(todo.size());
+    std::atomic<size_t> next(0);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 8; ++t) {
+        workers.emplace_back([&] {
+            for (size_t i = next++; i < todo.size(); i = next++) {
+                built[i] = ggml_metal_ane_prog_build(dev, todo[i].second);
+            }
+        });
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+    for (size_t i = 0; i < todo.size(); ++i) {
+        progs[todo[i].first] = built[i];
+    }
+    GGML_LOG_INFO("%s: built %zu ANE programs in %.1f s (%d loaded)\n", __func__, todo.size(), (ggml_time_us() - t_start)/1e6, ggml_metal_ane_n_loaded());
+
+    return progs;
+}
+
 void ggml_metal_ane_prepare(ggml_metal_device_t dev, ggml_cgraph * gf, void ** event, uint64_t * value) {
+    bool any = false;
+    for (int i = 0; i < gf->n_nodes && !any; ++i) {
+        any = gf->nodes[i]->op == GGML_OP_ANE_MM;
+    }
+    if (!any) {
+        return;
+    }
+    auto & progs = ggml_metal_ane_progs(dev, gf);
+    ggml_tensor * prev = nullptr;
     for (int i = 0; i < gf->n_nodes; ++i) {
         ggml_tensor * node = gf->nodes[i];
         if (node->op != GGML_OP_ANE_MM) {
@@ -2134,9 +2178,18 @@ void ggml_metal_ane_prepare(ggml_metal_device_t dev, ggml_cgraph * gf, void ** e
         if (!*event) {
             *event = ggml_metal_ane_event_new(ggml_metal_device_get_obj(dev));
         }
-        ggml_metal_ane_node st = { ggml_metal_ane_prog_get(dev, node), *event, *value + 1 };
+        ggml_metal_ane_node st = { progs.at(ggml_metal_ane_prog_key(node)), *event, *value + 1, nullptr };
         *value += 2;
         memcpy((char *) node->op_params + GGML_METAL_ANE_NODE_OFFS, &st, sizeof(st));
+        if (prev) {
+            ggml_metal_ane_node ps = ggml_metal_ane_node_get(prev);
+            ps.next = st.prog;
+            memcpy((char *) prev->op_params + GGML_METAL_ANE_NODE_OFFS, &ps, sizeof(ps));
+        }
+        prev = node;
+    }
+    if (*event) {
+        ggml_metal_ane_warm();
     }
     if (ggml_metal_ane_failed()) {
         GGML_ABORT("an ANE run failed or timed out in the previous graph");
@@ -2180,7 +2233,7 @@ int ggml_metal_op_ane_mm(ggml_metal_op_t ctx, int idx) {
     }
 
     ggml_metal_op_between_encoders(ctx, [&] {
-        ggml_metal_ane_encode_run(ctx->cmd_buf, st.event, st.value, st.prog, 2000);
+        ggml_metal_ane_encode_run(ctx->cmd_buf, st.event, st.value, st.prog, st.next, 2000);
     });
 
     return 1;
