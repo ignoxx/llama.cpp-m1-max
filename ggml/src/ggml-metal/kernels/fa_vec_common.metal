@@ -183,6 +183,17 @@ kernel void kernel_flash_attn_ext_vec(
         device const int * rows_list = FC_flash_attn_ext_vec_has_rows ?
             (device const int *) idx + (int64_t)(iq3%args.ne33)*args.ne11 : nullptr;
 
+        // positions-mode bias (ggml_flash_attn_ext_add_relpos_bias): each query row's position and bias row, once
+        const bool relpos = FC_flash_attn_ext_vec_has_indexed_bias && args.bias_n_keys < 0 && !FC_flash_attn_ext_vec_has_rows;
+        int qpos[Q];
+        device const float * brow[Q];
+        FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
+            const int q_row = min((int) (iq1*Q + qq), args.ne01 - 1);
+            const int64_t flat_q = (int64_t) iq3*args.ne01 + q_row;
+            qpos[qq] = relpos ? bias_indices[-args.bias_n_keys + flat_q] : 0;
+            brow[qq] = bias_table + flat_q*(int64_t) args.bias_query_stride + (int64_t) iq2*args.bias_n_bins;
+        }
+
         float slope = 1.0f;
 
         // ALiBi
@@ -270,6 +281,13 @@ kernel void kernel_flash_attn_ext_vec(
                             if (FC_flash_attn_ext_vec_has_indexed_bias) {
                                 if (FC_flash_attn_ext_vec_has_rows && spidx[tiisg] < 0) {
                                     m = -INFINITY;
+                                } else if (relpos) {
+                                    if (k_idx < args.ne11) {
+                                        const int kpos = bias_indices[k_idx];
+                                        const int d    = qpos[qq] - kpos;
+                                        const int last = args.bias_n_bins - 1;
+                                        m = half(float(m) + brow[qq][kpos >= 0 && d >= 0 && d < last ? d : last]);
+                                    }
                                 } else if (k_idx < args.ne11) {
                                     const int64_t flat_q = (int64_t) iq3*args.ne01 + q_row;
                                     m = fa_add_indexed_bias(m, bias_table, bias_indices, flat_q, iq2, k_idx, args.bias_n_bins, args.bias_n_keys, args.bias_query_stride);
