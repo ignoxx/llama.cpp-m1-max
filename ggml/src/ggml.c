@@ -1124,9 +1124,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATE_MIX",
     "REL_BIAS_TABLE",
     "SSM_CONV_DYN",
+    "SSM_CONV_SPLIT",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1247,9 +1248,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gate_mix(x)",
     "rel_bias_table(x)",
     "ssm_conv_dyn(x)",
+    "ssm_conv_split(x)",
 };
 
-static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
+static_assert(GGML_OP_COUNT == 107, "GGML_OP_COUNT != 107");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5717,6 +5719,37 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_ssm_conv_split
+
+struct ggml_tensor * ggml_ssm_conv_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c_w,
+        struct ggml_tensor  * taps) {
+    const int64_t d_conv  = c_w->ne[0];
+    const int64_t d_inner = c_w->ne[1];
+    const int64_t n_t     = cur->ne[1];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && c_w->type == GGML_TYPE_F32);
+    GGML_ASSERT(past->nb[0] == sizeof(float) && past->ne[0] == d_conv - 1 && past->ne[1] == d_inner && ggml_nrows(past) == d_inner);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && cur->ne[0] == d_inner && ggml_is_matrix(cur) && ggml_is_contiguous(c_w));
+    if (taps) {
+        GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps));
+        GGML_ASSERT(taps->ne[0] == d_conv && d_inner % taps->ne[1] == 0 && taps->ne[2] == n_t);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);
+
+    result->op     = GGML_OP_SSM_CONV_SPLIT;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = c_w;
+    result->src[3] = taps;
 
     return result;
 }

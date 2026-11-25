@@ -790,3 +790,34 @@ kernel void kernel_ssm_conv_dyn_f32(
     }
     ((device float *) (dst + t*args.nb1))[c] = sumf;
 }
+
+// see ggml_ssm_conv_split: one thread per (channel, token), threads along the channels
+kernel void kernel_ssm_conv_split_f32(
+        constant ggml_metal_kargs_ssm_conv_split & args,
+        device const char * past,
+        device const char * cur,
+        device const char * cw,
+        device const char * taps,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg.x;
+    const int t = tgpig.y;
+    if (c >= args.d_inner) {
+        return;
+    }
+
+    const int n = args.n;
+    device const float * p  = (device const float *) (past + c*args.nb_p1);
+    device const float * w  = (device const float *) (cw   + c*args.nb_c1);
+    device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + t*args.nb_t2);
+
+    float sumf = 0.0f;
+    for (int k = 0; k < n; ++k) {
+        const int j = t + k;
+        const float xv = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+        sumf += xv*(args.has_taps ? w[k] + tp[k] : w[k]);
+    }
+    ((device float *) (dst + t*args.nb1))[c] = sumf;
+}

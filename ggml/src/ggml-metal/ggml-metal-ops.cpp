@@ -383,6 +383,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_ssm_conv_dyn(ctx, idx);
             } break;
+        case GGML_OP_SSM_CONV_SPLIT:
+            {
+                n_fuse = ggml_metal_op_ssm_conv_split(ctx, idx);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
@@ -1811,6 +1815,48 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * past = op->src[0];
+    const ggml_tensor * cur  = op->src[1];
+    const ggml_tensor * cw   = op->src[2];
+    const ggml_tensor * taps = op->src[3];
+
+    ggml_metal_kargs_ssm_conv_split args = {
+        /*.n        =*/ (int32_t) cw->ne[0],
+        /*.d_inner  =*/ (int32_t) cw->ne[1],
+        /*.n_t      =*/ (int32_t) op->ne[1],
+        /*.per_h    =*/ taps ? (int32_t) (cw->ne[1]/taps->ne[1]) : 1,
+        /*.has_taps =*/ taps != nullptr,
+        /*.nb_p1    =*/ past->nb[1],
+        /*.nb_x1    =*/ cur->nb[1],
+        /*.nb_c1    =*/ cw->nb[1],
+        /*.nb_t1    =*/ taps ? taps->nb[1] : 0,
+        /*.nb_t2    =*/ taps ? taps->nb[2] : 0,
+        /*.nb1      =*/ op->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_split(lib);
+
+    const int nth = 256;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cw),   3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps ? taps : cw), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, op->ne[1], 1, nth, 1, 1);
 
     return 1;
 }

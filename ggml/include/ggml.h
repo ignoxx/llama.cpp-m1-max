@@ -440,6 +440,7 @@ extern "C" {
         GGML_OP_GATE_MIX,
         GGML_OP_REL_BIAS_TABLE,
         GGML_OP_SSM_CONV_DYN,
+        GGML_OP_SSM_CONV_SPLIT,
 
         GGML_OP_COUNT,
     };
@@ -2344,6 +2345,17 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+    // causal depthwise conv of one sequence over [past; cur] without building the window:
+    //   X[j, c] = j < d_conv - 1 ? past[j, c] : cur[c, j - (d_conv - 1)],  y[c, t] = sum_k X[t + k, c]*(c_w[k, c] + taps[k, h(c), t])
+    // past [d_conv - 1, d_inner] (rows of contiguous floats), cur [d_inner, n_t] (rows of contiguous floats), c_w [d_conv, d_inner],
+    // taps (optional) [d_conv, n_head, n_t] -> y [d_inner, n_t]
+    GGML_API struct ggml_tensor * ggml_ssm_conv_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * c_w,
+            struct ggml_tensor  * taps);
 
     // causal depthwise conv with per-token taps per head: y[c, t] = sum_k x[k + t, c]*(c_w[k, c] + taps[k, c/(d_inner/n_head), t])
     // x [d_conv - 1 + n_t, d_inner, 1] (one sequence), c_w [d_conv, d_inner], taps [d_conv, n_head, n_t] -> [d_inner, n_t]

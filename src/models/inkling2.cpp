@@ -310,6 +310,28 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         return out;
     }
 
+    // a batch of one sequence that fills the next state, the weights folded: the conv reads [past; cur] in place
+    // (no transposed window), the next state is the last n_conv - 1 tokens of cur
+    if (n_seqs == 1 && n_tokens >= n_conv - 1 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) &&
+            ggml_is_contiguous(cur) && (!dynamic || ggml_is_contiguous(dynamic)) && !getenv("LLAMA_CONV_SPLIT_DISABLE")) {
+        ggml_tensor * past2 = ggml_view_2d(ctx0, history, n_conv - 1, n_channels, history->nb[1], offset*history->nb[1]);
+        ggml_tensor * cur2  = ggml_reshape_2d(ctx0, cur, n_channels, n_tokens);
+        ggml_tensor * taps  = dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
+
+        ggml_tensor * out = ggml_ssm_conv_split(ctx0, past2, cur2, it->second, taps);
+
+        const size_t row_size = state->nb[1];
+        ggml_tensor * cell = ggml_view_2d(ctx0, state, n_conv - 1, n_channels, (n_conv - 1)*ggml_element_size(state),
+                inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
+        ggml_tensor * tail = ggml_view_2d(ctx0, cur2, n_channels, n_conv - 1, cur2->nb[1], (n_tokens - (n_conv - 1))*cur2->nb[1]);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, tail), cell));
+
+        if (has_dynamic) {
+            out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
+        }
+        return residual ? ggml_add(ctx0, residual, out) : out;
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 

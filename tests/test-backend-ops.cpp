@@ -2429,6 +2429,30 @@ struct test_l2_norm_clip : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV_SPLIT, past as a channel slice of a wider history as in the graph
+struct test_ssm_conv_split : public test_case {
+    const int64_t n, d_inner, n_head, n_t;
+    const bool with_taps;
+
+    std::string vars() override {
+        return VARS_TO_STR5(n, d_inner, n_head, n_t, with_taps);
+    }
+
+    test_ssm_conv_split(int64_t n = 4, int64_t d_inner = 1024, int64_t n_head = 8, int64_t n_t = 7, bool with_taps = true)
+        : n(n), d_inner(d_inner), n_head(n_head), n_t(n_t), with_taps(with_taps) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n - 1, 3*d_inner);
+        ggml_tensor * past = ggml_view_2d(ctx, hist, n - 1, d_inner, hist->nb[1], d_inner*hist->nb[1]);
+        ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);
+        ggml_tensor * cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
+        ggml_tensor * taps = with_taps ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_head, n_t) : nullptr;
+        ggml_tensor * out = ggml_ssm_conv_split(ctx, past, cur, cw, taps);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_SSM_CONV_DYN
 struct test_ssm_conv_dyn : public test_case {
     const int64_t n, d_inner, n_head, n_t;
@@ -11584,6 +11608,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    for (bool taps : {false, true}) {
+        test_cases.emplace_back(new test_ssm_conv_split(4, 1024, 8, 1, taps));
+        test_cases.emplace_back(new test_ssm_conv_split(4, 1024, 8, 2, taps));
+        test_cases.emplace_back(new test_ssm_conv_split(4, 2304, 8, 512, taps));
+        test_cases.emplace_back(new test_ssm_conv_split(3, 30, 3, 5, taps));
+    }
     test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 1));
     test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 512));
     test_cases.emplace_back(new test_ssm_conv_dyn(3, 30, 3, 5));

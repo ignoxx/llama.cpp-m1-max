@@ -10128,6 +10128,37 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// ggml_compute_forward_ssm_conv_split
+
+void ggml_compute_forward_ssm_conv_split(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * past = dst->src[0];
+    const ggml_tensor * cur  = dst->src[1];
+    const ggml_tensor * cw   = dst->src[2];
+    const ggml_tensor * taps = dst->src[3];
+
+    const int64_t n       = cw->ne[0];
+    const int64_t d_inner = cw->ne[1];
+    const int64_t n_t     = dst->ne[1];
+    const int64_t per_h   = taps ? d_inner/taps->ne[1] : 1;
+
+    for (int64_t c = params->ith; c < d_inner; c += params->nth) {
+        const float * p = (const float *) ((const char *) past->data + c*past->nb[1]);
+        const float * w = (const float *) ((const char *) cw->data + c*cw->nb[1]);
+        for (int64_t t = 0; t < n_t; ++t) {
+            const float * tp = taps ? (const float *) ((const char *) taps->data + (c/per_h)*taps->nb[1] + t*taps->nb[2]) : nullptr;
+            float sumf = 0.0f;
+            for (int64_t k = 0; k < n; ++k) {
+                const int64_t j = t + k;
+                const float xv = j < n - 1 ? p[j] : ((const float *) ((const char *) cur->data + (j - (n - 1))*cur->nb[1]))[c];
+                sumf += xv*(tp ? w[k] + tp[k] : w[k]);
+            }
+            ((float *) ((char *) dst->data + t*dst->nb[1]))[c] = sumf;
+        }
+    }
+}
+
 // ggml_compute_forward_ssm_conv_dyn
 
 void ggml_compute_forward_ssm_conv_dyn(
