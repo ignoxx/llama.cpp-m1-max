@@ -2830,7 +2830,7 @@ void kernel_mul_mv_iq4_nl_f32_impl(
         ushort sgitg) {
     const short NSG = FC_mul_mv_nsg;
 
-    threadgroup float * shmem_f32 = (threadgroup float *) shmem;
+    threadgroup half * shmem_h = (threadgroup half *) shmem;
 
     const int r0 = tgpig.x;
     const int r1 = tgpig.y;
@@ -2853,10 +2853,10 @@ void kernel_mul_mv_iq4_nl_f32_impl(
     const short ix = tiisg/2;  // 0...15
     const short it = tiisg%2;  // 0 or 1
 
-    shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg%16];
+    shmem_h[tiisg] = (half) kvalues_iq4nl_f[tiisg%16];
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float4 yl[4];
+    half4 yl[4];
     float sumf[NR0]={0.f};
 
     device const float * yb = y + ix*QK4_NL + it*8;
@@ -2864,41 +2864,42 @@ void kernel_mul_mv_iq4_nl_f32_impl(
     uint32_t aux32[2];
     thread const uint8_t * q8 = (thread const uint8_t *)aux32;
 
-    float4 qf1, qf2;
+    half4 qf1, qf2;
 
     // [TAG_MUL_MV_WEIRD]
     for (int ib = ix; ib < nb && ib < ns01; ib += 16) {
         device const float4 * y4 = (device const float4 *)yb;
-        yl[0] = y4[0];
-        yl[1] = y4[4];
-        yl[2] = y4[1];
-        yl[3] = y4[5];
+        yl[0] = (half4) y4[0];
+        yl[1] = (half4) y4[4];
+        yl[2] = (half4) y4[1];
+        yl[3] = (half4) y4[5];
 
         for (short row = 0; row < NR0; row++) {
-            device const block_iq4_nl & xb = x[row*ns01 + ib];
+            // the last rows of a matrix whose row count is not a multiple of NR0*NSG read the last row (their sums are not written)
+            device const block_iq4_nl & xb = x[(min(first_row + row, (int) args.ne01 - 1) - first_row)*ns01 + ib];
             device const uint16_t * q4 = (device const uint16_t *)(xb.qs + 8*it);
 
-            float4 acc1 = {0.f}, acc2 = {0.f};
+            half4 acc1 = {0.h}, acc2 = {0.h};
 
             aux32[0] = q4[0] | (q4[1] << 16);
             aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
             aux32[0] &= 0x0f0f0f0f;
-            qf1 = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
-            qf2 = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
             acc1 += yl[0] * qf1;
             acc2 += yl[1] * qf2;
 
             aux32[0] = q4[2] | (q4[3] << 16);
             aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
             aux32[0] &= 0x0f0f0f0f;
-            qf1 = {shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]};
-            qf2 = {shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]};
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
             acc1 += yl[2] * qf1;
             acc2 += yl[3] * qf2;
 
             acc1 += acc2;
 
-            sumf[row] += (float)xb.d * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
+            sumf[row] += (float)xb.d * ((float)acc1[0] + (float)acc1[1] + (float)acc1[2] + (float)acc1[3]);
         }
 
         yb += 16 * QK4_NL;

@@ -14780,6 +14780,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         }
     }
 
+    // DRAM-bound: all 128 experts per call (no reuse across runs in the 48 MB system cache), and the 201K-row Q8_0 output head
+    for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 128, false, 2304, 1, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 128, false, 2304, 1, 1152));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 201024, 1, 2304, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, 1, 2304, {1, 1}, {1, 1}));
+
+    // inkling 2 mini attention: 8 KV heads x 3, head 128, a 1024-query ubatch, plain vs indexed bias
+    for (int64_t kv : {2048, 16384}) {
+        for (int64_t nb : {1, 1024}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
+            test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16));
+        }
+    }
+
     // inkling 2 mini experts (gate_up 2304 -> 2304, down 1152 -> 2304), 128 experts, top-8
     for (int bs : {1, 2, 4, 8}) {
         for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
