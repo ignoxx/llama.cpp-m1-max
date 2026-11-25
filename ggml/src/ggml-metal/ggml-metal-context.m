@@ -566,6 +566,67 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+        // GGML_METAL_PROFILE=N: run every node (fusion group) in its own command buffer, wait for it and accumulate its GPU
+        // time per op and tensor-name prefix; print the totals per graph after N graphs. Serializes the graph: profiling only
+        const int profile_n = getenv("GGML_METAL_PROFILE") ? atoi(getenv("GGML_METAL_PROFILE")) : 0;
+        if (profile_n > 0 && n_cb == 1 && !use_capture) {
+            enum { N_KEYS = 512 };
+            static char   keys[N_KEYS][64];
+            static double t_key[N_KEYS];
+            static int    c_key[N_KEYS];
+            static int    n_keys = 0;
+            static int    n_graphs = 0;
+            static double t_total = 0.0;
+
+            for (int i0 = 0; i0 < gf->n_nodes; ) {
+                const int i1 = MIN(i0 + ggml_metal_fusion_max(gf, i0), gf->n_nodes);
+
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1, ctx->use_concurrency, false, 0);
+                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                    const int res = ggml_metal_op_encode(ctx_op, idx);
+                    if (res == 0) {
+                        break;
+                    }
+                    idx += res - 1;
+                }
+                ggml_metal_op_free(ctx_op);
+                [cmd_buf commit];
+                [cmd_buf waitUntilCompleted];
+
+                const struct ggml_tensor * node = gf->nodes[i0];
+                if (!ggml_op_is_empty(node->op)) {
+                    char key[64];
+                    snprintf(key, sizeof(key), "%s%s %.36s", ggml_op_desc(node), i1 - i0 > 1 ? "+" : "", (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]->name[0] ? node->src[0]->name : node->name);
+                    // drop the layer number and node ids so the layers aggregate
+                    for (char * c = key; *c; ++c) { if (*c >= '0' && *c <= '9') *c = '#'; }
+                    const double dt = (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime)*1e6;
+                    int k = 0;
+                    while (k < n_keys && strcmp(keys[k], key) != 0) { ++k; }
+                    if (k == n_keys && n_keys < N_KEYS) { strcpy(keys[n_keys], key); t_key[n_keys] = 0.0; c_key[n_keys] = 0; ++n_keys; }
+                    if (k < N_KEYS) { t_key[k] += dt; c_key[k] += 1; }
+                    t_total += dt;
+                }
+                i0 = i1;
+            }
+
+            if (++n_graphs == profile_n) {
+                fprintf(stderr, "metal profile: %d graphs, %.1f us per graph serialized\n", n_graphs, t_total/n_graphs);
+                for (int r = 0; r < 40 && r < n_keys; ++r) {
+                    int best = r;
+                    for (int k = r + 1; k < n_keys; ++k) { if (t_key[k] > t_key[best]) best = k; }
+                    char tk[64]; strcpy(tk, keys[r]); strcpy(keys[r], keys[best]); strcpy(keys[best], tk);
+                    const double tt = t_key[r]; t_key[r] = t_key[best]; t_key[best] = tt;
+                    const int tc = c_key[r]; c_key[r] = c_key[best]; c_key[best] = tc;
+                    fprintf(stderr, "  %8.1f us/graph %5.1f%%  %6.1f us x %5.1f  %s\n", t_key[r]/n_graphs, 100.0*t_key[r]/t_total,
+                            t_key[r]/c_key[r], (double) c_key[r]/n_graphs, keys[r]);
+                }
+                n_keys = 0; t_total = 0.0; n_graphs = 0;
+            }
+
+            return GGML_STATUS_SUCCESS;
+        }
+
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 

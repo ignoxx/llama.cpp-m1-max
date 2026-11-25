@@ -1833,7 +1833,8 @@ int ggml_metal_op_gate_mix(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(ts[i]), 1 + i);
     }
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], 1, nth, 1, 1);
+    // one element per thread, the row in chunks of nth
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], (op->ne[0] + nth - 1)/nth, nth, 1, 1);
 
     return 1;
 }
@@ -1893,9 +1894,14 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
         /*.nb_s1   =*/ states ? states->nb[1] : 0,
         /*.nb_s2   =*/ states ? states->nb[2] : 0,
         /*.eps     =*/ ggml_get_op_params_f32(op, 0),
+        /*.n_split =*/ 1,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib);
+    // few (token, query) pairs: split the output over more threadgroups so more GPU cores take part
+    const int64_t n_pairs = cur->ne[1]*query->ne[1];
+    args.n_split = n_pairs >= 64 ? 1 : (int32_t) std::min<int64_t>(16, 64/n_pairs);
+
+    auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, args.n_state);
 
     const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     const size_t smem = GGML_PAD((nth/32)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
@@ -1910,7 +1916,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
 
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, cur->ne[1], query->ne[1], 1, nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, cur->ne[1], query->ne[1], args.n_split, nth, 1, 1);
 
     return 1;
 }

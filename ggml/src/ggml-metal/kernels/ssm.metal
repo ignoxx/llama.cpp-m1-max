@@ -475,7 +475,10 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
     }
 }
 
-// one threadgroup per (token, query): see ggml_depth_mix
+constant int FC_depth_mix_ns [[function_constant(FC_DEPTH_MIX + 0)]];
+
+// threadgroups (token, query, slice): each computes the scores over the whole row and writes one slice of the output.
+// The state count is a function constant, so the per-state accumulators stay in registers
 kernel void kernel_depth_mix_f32(
         constant ggml_metal_kargs_depth_mix & args,
         device const char * cur,
@@ -489,73 +492,102 @@ kernel void kernel_depth_mix_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort3  ntg3[[threads_per_threadgroup]],
         ushort   nsg[[simdgroups_per_threadgroup]]) {
+    constexpr int NS_MAX = GGML_METAL_DEPTH_MIX_MAX_STATES;
+    const int ns  = FC_depth_mix_ns;
     const int ntg = ntg3.x;
     const int t = tgpig.x;
     const int j = tgpig.y;
 
     const int n_embd  = args.n_embd;
-    const int n_state = args.n_state;
-    const int n_acc   = n_state + 2; // sum of squares of cur, cur.q, then s_i.q
+    const int n_slice = (n_embd + args.n_split - 1)/args.n_split;
+    const int e0 = tgpig.z*n_slice;
+    const int e1 = min(n_embd, e0 + n_slice);
 
     device const float * c = (device const float *) (cur   + t*args.nb_c1);
     device const float * q = (device const float *) (query + j*args.nb_q1);
     device const char  * s = states + t*args.nb_s2;
 
-    float acc[GGML_METAL_DEPTH_MIX_MAX_STATES + 2];
-    for (int k = 0; k < n_acc; ++k) {
-        acc[k] = 0.0f;
+    float a_ss = 0.0f;
+    float a_cq = 0.0f;
+    float a_sq[NS_MAX];
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+        a_sq[i] = 0.0f;
     }
 
     for (int e = tiitg; e < n_embd; e += ntg) {
         const float qe = q[e];
         const float ce = c[e];
-        acc[0] += ce*ce;
-        acc[1] += ce*qe;
-        for (int i = 0; i < n_state; ++i) {
-            acc[2 + i] += ((device const float *) (s + i*args.nb_s1))[e]*qe;
+        a_ss += ce*ce;
+        a_cq += ce*qe;
+        FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+            if (i < ns) {
+                a_sq[i] += ((device const float *) (s + i*args.nb_s1))[e]*qe;
+            }
         }
     }
 
-    for (int k = 0; k < n_acc; ++k) {
-        const float v = simd_sum(acc[k]);
-        if (tiisg == 0) {
-            shmem[sgitg*n_acc + k] = v;
+    const int n_acc = ns + 2;
+    a_ss = simd_sum(a_ss);
+    a_cq = simd_sum(a_cq);
+    if (tiisg == 0) {
+        shmem[sgitg*n_acc + 0] = a_ss;
+        shmem[sgitg*n_acc + 1] = a_cq;
+    }
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+        if (i < ns) {
+            const float v = simd_sum(a_sq[i]);
+            if (tiisg == 0) {
+                shmem[sgitg*n_acc + 2 + i] = v;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float tot[GGML_METAL_DEPTH_MIX_MAX_STATES + 2];
-    for (int k = 0; k < n_acc; ++k) {
+    float t_ss = 0.0f, t_cq = 0.0f;
+    float p[NS_MAX];
+    for (int g = 0; g < nsg; ++g) {
+        t_ss += shmem[g*n_acc + 0];
+        t_cq += shmem[g*n_acc + 1];
+    }
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
         float v = 0.0f;
-        for (int g = 0; g < nsg; ++g) {
-            v += shmem[g*n_acc + k];
+        if (i < ns) {
+            for (int g = 0; g < nsg; ++g) {
+                v += shmem[g*n_acc + 2 + i];
+            }
         }
-        tot[k] = v;
+        p[i] = v;
     }
 
-    const float scale    = 1.0f/sqrt(tot[0]/n_embd + args.eps);
+    const float scale    = 1.0f/sqrt(t_ss/n_embd + args.eps);
     const float kq_scale = 1.0f/sqrt((float) n_embd);
 
     // softmax over [norm(cur), s_0, ..., s_n-1]
-    float p[GGML_METAL_DEPTH_MIX_MAX_STATES + 1];
-    p[0] = tot[1]*scale*kq_scale;
-    float max = p[0];
-    for (int i = 0; i < n_state; ++i) {
-        p[1 + i] = tot[2 + i]*kq_scale;
-        max = fmax(max, p[1 + i]);
+    float p_c = t_cq*scale*kq_scale;
+    float max = p_c;
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+        if (i < ns) {
+            p[i] *= kq_scale;
+            max = fmax(max, p[i]);
+        }
     }
-    float sum = 0.0f;
-    for (int i = 0; i <= n_state; ++i) {
-        p[i] = exp(p[i] - max);
-        sum += p[i];
+    p_c = exp(p_c - max);
+    float sum = p_c;
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+        if (i < ns) {
+            p[i] = exp(p[i] - max);
+            sum += p[i];
+        }
     }
     const float inv_sum = 1.0f/sum;
 
     device float * d = (device float *) dst + (int64_t) t*args.n_query*n_embd + j;
-    for (int e = tiitg; e < n_embd; e += ntg) {
-        float v = p[0]*(c[e]*scale);
-        for (int i = 0; i < n_state; ++i) {
-            v += p[1 + i]*((device const float *) (s + i*args.nb_s1))[e];
+    for (int e = e0 + tiitg; e < e1; e += ntg) {
+        float v = p_c*(c[e]*scale);
+        FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+            if (i < ns) {
+                v += p[i]*((device const float *) (s + i*args.nb_s1))[e];
+            }
         }
         d[(int64_t) e*args.n_query] = v*inv_sum;
     }
@@ -612,6 +644,7 @@ kernel void kernel_gate_mix_f32(
         ushort3   ntg[[threads_per_threadgroup]]) {
     const int i1 = tgpig.x;
     const int i2 = tgpig.y;
+    const int i0 = tgpig.z*ntg.x + tpitg.x;
 
     device const float * c  = (device const float *) (cur + i1*args.nb1[0] + i2*args.nb2[0]);
     device const float * m  = (device const float *) (msg + i1*args.nb1[1] + i2*args.nb2[1]);
@@ -619,7 +652,8 @@ kernel void kernel_gate_mix_f32(
     device const float * fr = (device const float *) (f   + i1*args.nb1[3] + i2*args.nb2[3]);
     device       float * d  = (device       float *) (dst + i1*args.nb1[4] + i2*args.nb2[4]);
 
-    for (int i = tpitg.x; i < args.ne0; i += ntg.x) {
+    if (i0 < args.ne0) {
+        const int i = i0;
         const float tf = precise::tanh(fr[i]);
         const float tg = precise::tanh(gr[i]);
         d[i] = (c[i] - tf*c[i]) + tg*m[i];

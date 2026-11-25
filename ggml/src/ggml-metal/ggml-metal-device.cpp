@@ -611,12 +611,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_step(gg
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib) {
-    const char * name = "kernel_depth_mix_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, int32_t n_state) {
+    const char * base = "kernel_depth_mix_f32";
+    char name[256];
+    snprintf(name, sizeof(name), "%s_ns=%d", base, n_state);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int32(cv, n_state, FC_DEPTH_MIX + 0);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
     }
 
     return res;
