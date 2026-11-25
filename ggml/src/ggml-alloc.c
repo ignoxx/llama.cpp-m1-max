@@ -491,7 +491,40 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // reuse delay (GGML_ALLOC_REUSE_DELAY = n nodes, default 16; 0 disables): freed memory of small tensors becomes
+    // reusable only n nodes later, so a node's output is not placed where the previous nodes still read - backends that
+    // run independent nodes concurrently (Metal) would otherwise see a write-after-read hazard and put a barrier between
+    // them (Inkling 2 decode on M1 Max: 1361 -> 1272 barriers per token, +1.6%). Only tensors below
+    // GGML_ALLOC_REUSE_DELAY_MAX_KB (default 256 KiB) are delayed, so large (prefill) graphs allocate as before
+    int reuse_delay;
+    size_t reuse_delay_max_size; // larger tensors are reused at once (prefill: their quick reuse keeps the caches warm)
+    int cur_node;
+    struct pending_free * pending; // [n_pending_max]
+    int n_pending;
+    int n_pending_max;
 };
+
+struct pending_free {
+    struct ggml_dyn_tallocr * alloc;
+    struct buffer_address addr;
+    size_t size;
+    int node; // the node index at which it was freed
+};
+
+// release the pending frees that are at least reuse_delay nodes old (all when flush)
+static void ggml_gallocr_release_pending(struct ggml_gallocr * galloc, bool flush) {
+    int j = 0;
+    for (int i = 0; i < galloc->n_pending; ++i) {
+        struct pending_free * pf = &galloc->pending[i];
+        if (flush || galloc->cur_node - pf->node >= galloc->reuse_delay) {
+            ggml_dyn_tallocr_free_bytes(pf->alloc, pf->addr, pf->size);
+        } else {
+            galloc->pending[j++] = *pf;
+        }
+    }
+    galloc->n_pending = j;
+}
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
     ggml_gallocr_t galloc = (ggml_gallocr_t)calloc(1, sizeof(struct ggml_gallocr));
@@ -537,6 +570,8 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     if (galloc == NULL) {
         return;
     }
+
+    free(galloc->pending);
 
     for (int i = 0; i < galloc->n_buffers; i++) {
         if (galloc->buffers != NULL) {
@@ -705,7 +740,16 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     remove_allocated_tensor(alloc, hn->addr, node);
 #endif
 
-    ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
+    if (galloc->reuse_delay > 0 && size < galloc->reuse_delay_max_size) {
+        if (galloc->n_pending == galloc->n_pending_max) {
+            galloc->n_pending_max = galloc->n_pending_max ? 2*galloc->n_pending_max : 64;
+            galloc->pending = realloc(galloc->pending, galloc->n_pending_max*sizeof(struct pending_free));
+            GGML_ASSERT(galloc->pending != NULL);
+        }
+        galloc->pending[galloc->n_pending++] = (struct pending_free) { alloc, hn->addr, size, galloc->cur_node };
+    } else {
+        ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
+    }
     hn->allocated = false;
 }
 
@@ -759,9 +803,17 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 
     // allocate tensors
+    galloc->reuse_delay = getenv("GGML_ALLOC_REUSE_DELAY") ? atoi(getenv("GGML_ALLOC_REUSE_DELAY")) : 16;
+    galloc->reuse_delay_max_size = (size_t) (getenv("GGML_ALLOC_REUSE_DELAY_MAX_KB") ? atoi(getenv("GGML_ALLOC_REUSE_DELAY_MAX_KB")) : 256)*1024;
+    galloc->n_pending   = 0;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+
+        galloc->cur_node = i;
+        if (galloc->n_pending > 0) {
+            ggml_gallocr_release_pending(galloc, false);
+        }
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -818,6 +870,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             AT_PRINTF("\n");
         }
     }
+
+    ggml_gallocr_release_pending(galloc, true);
 }
 
 static bool ggml_gallocr_reserve_n_impl(
