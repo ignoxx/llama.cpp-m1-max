@@ -100,6 +100,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
+    prebuild_histories();
     std::vector<ggml_tensor *> blocks;
     int visit = 0;
     for (int il = 0; il < start; ++il) {

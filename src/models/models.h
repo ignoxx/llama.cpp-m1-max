@@ -2609,6 +2609,11 @@ struct llama_model_inkling2 : public llama_model_base {
         std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stacks;
 
         std::map<int64_t, ggml_tensor *> zero_sinks; // by head count
+
+        // the recurrent state history of every cache slot, gathered at the start of the graph (they only read the cache,
+        // so they run in one concurrent phase instead of one step per layer)
+        void prebuild_histories();
+        std::map<int, ggml_tensor *> histories;
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

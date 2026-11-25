@@ -495,6 +495,15 @@ void llama_model_inkling2::graph::ane_proj(ggml_tensor * const * x, int n_x, ggm
     }
 }
 
+void llama_model_inkling2::graph::prebuild_histories() {
+    for (int il = 0; il < (int) hparams.n_layer(); ++il) {
+        ggml_tensor * h = build_rs(recr, recr->mctx->get_r_l(il), hparams.n_embd_r(), ubatch.n_seqs);
+        h = ggml_reshape_3d(ctx0, h, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+        ggml_build_forward_expand(gf, h);
+        histories[il] = h;
+    }
+}
+
 ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
@@ -513,8 +522,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
-    ggml_tensor * history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
-    history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+    ggml_tensor * history = histories.count(il) ? histories.at(il) : nullptr;
+    if (!history) {
+        history = build_rs(recr, state, hparams.n_embd_r(), ubatch.n_seqs);
+        history = ggml_reshape_3d(ctx0, history, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+    }
 
     ggml_tensor * inpSA = cur;
 
@@ -707,6 +719,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inputs();
+    prebuild_histories();
 
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < n_layer; ++il) {
