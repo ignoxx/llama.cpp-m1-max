@@ -375,6 +375,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_gate_mix(ctx, idx);
             } break;
+        case GGML_OP_REL_BIAS_TABLE:
+            {
+                n_fuse = ggml_metal_op_rel_bias_table(ctx, idx);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
@@ -1803,6 +1807,45 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * bias  = op->src[0];
+    const ggml_tensor * r     = op->src[1];
+    const ggml_tensor * sinks = op->src[2];
+
+    ggml_metal_kargs_rel_bias_table args = {
+        /*.n_rel  =*/ (int32_t) bias->ne[0],
+        /*.n_bins =*/ (int32_t) op->ne[0],
+        /*.n_head =*/ (int32_t) op->ne[1],
+        /*.nb_b1  =*/ bias->nb[1],
+        /*.nb_r1  =*/ r->nb[1],
+        /*.nb_r2  =*/ r->nb[2],
+        /*.nb_s0  =*/ sinks->nb[0],
+        /*.nb_s1  =*/ sinks->nb[1],
+        /*.nb1    =*/ op->nb[1],
+        /*.nb2    =*/ op->nb[2],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib);
+
+    const int nth = 256;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),     2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, op->ne[1], op->ne[2], nth, 1, 1);
 
     return 1;
 }

@@ -1122,9 +1122,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DEPTH_MIX",
     "SSM_CONV_STEP",
     "GATE_MIX",
+    "REL_BIAS_TABLE",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1243,9 +1244,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "depth_mix(x)",
     "ssm_conv_step(x)",
     "gate_mix(x)",
+    "rel_bias_table(x)",
 };
 
-static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
+static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5689,6 +5691,27 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_rel_bias_table
+
+struct ggml_tensor * ggml_rel_bias_table(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * bias,
+        struct ggml_tensor  * r,
+        struct ggml_tensor  * sinks) {
+    GGML_ASSERT(bias->type == GGML_TYPE_F32 && r->type == GGML_TYPE_F32 && sinks->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(bias) && ggml_is_contiguous(r) && sinks->nb[0] == sizeof(float));
+    GGML_ASSERT(r->ne[0] == bias->ne[0] && sinks->ne[0] == r->ne[1] && ggml_nrows(sinks) == r->ne[2] && r->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, bias->ne[1] + 1, r->ne[1], r->ne[2]);
+
+    result->op     = GGML_OP_REL_BIAS_TABLE;
+    result->src[0] = bias;
+    result->src[1] = r;
+    result->src[2] = sinks;
 
     return result;
 }

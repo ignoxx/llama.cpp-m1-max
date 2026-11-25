@@ -10108,6 +10108,38 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// ggml_compute_forward_rel_bias_table
+
+void ggml_compute_forward_rel_bias_table(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * bias  = dst->src[0];
+    const ggml_tensor * r     = dst->src[1];
+    const ggml_tensor * sinks = dst->src[2];
+
+    const int64_t n_rel  = bias->ne[0];
+    const int64_t n_bins = dst->ne[0];
+    const int64_t n_rows = dst->ne[1]*dst->ne[2];
+
+    for (int64_t row = params->ith; row < n_rows; row += params->nth) {
+        const int64_t h = row % dst->ne[1];
+        const int64_t t = row / dst->ne[1];
+        const float * rr = (const float *) ((const char *) r->data + h*r->nb[1] + t*r->nb[2]);
+        const float   s  = *(const float *) ((const char *) sinks->data + h*sinks->nb[0] + t*sinks->nb[1]);
+        float * d = (float *) ((char *) dst->data + h*dst->nb[1] + t*dst->nb[2]);
+        for (int64_t b = 0; b < n_bins; ++b) {
+            float v = 0.0f;
+            if (b < n_bins - 1) {
+                const float * bb = (const float *) ((const char *) bias->data + b*bias->nb[1]);
+                for (int64_t k = 0; k < n_rel; ++k) {
+                    v += bb[k]*rr[k];
+                }
+            }
+            d[b] = v - s;
+        }
+    }
+}
+
 // ggml_compute_forward_gate_mix
 
 void ggml_compute_forward_gate_mix(

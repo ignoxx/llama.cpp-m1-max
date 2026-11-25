@@ -979,6 +979,19 @@ typedef struct {
 #define GGML_METAL_DEPTH_MIX_MAX_STATES 16
 
 typedef struct {
+    int32_t  n_rel;
+    int32_t  n_bins;  // output rows, the last is the zero (padding) bin
+    int32_t  n_head;
+    uint64_t nb_b1;   // bias, per bin
+    uint64_t nb_r1;   // r, per head
+    uint64_t nb_r2;   //    per token
+    uint64_t nb_s0;   // sinks
+    uint64_t nb_s1;
+    uint64_t nb1;     // dst
+    uint64_t nb2;
+} ggml_metal_kargs_rel_bias_table;
+
+typedef struct {
     int32_t  ne0;
     int32_t  ne1;
     uint64_t nb1[5]; // cur, msg, g, f, dst

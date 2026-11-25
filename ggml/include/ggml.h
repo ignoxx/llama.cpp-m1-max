@@ -438,6 +438,7 @@ extern "C" {
         GGML_OP_DEPTH_MIX,
         GGML_OP_SSM_CONV_STEP,
         GGML_OP_GATE_MIX,
+        GGML_OP_REL_BIAS_TABLE,
 
         GGML_OP_COUNT,
     };
@@ -2333,6 +2334,14 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+    // relative-position bias table: res[b, h, t] = (b < n_bins - 1 ? sum_k bias[k, b]*r[k, h, t] : 0) - sinks[h, t]
+    // bias [n_rel, n_bins - 1], r [n_rel, n_head, n_tokens] (contiguous), sinks [n_head, n_tokens] -> [n_bins, n_head, n_tokens]
+    GGML_API struct ggml_tensor * ggml_rel_bias_table(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * bias,
+            struct ggml_tensor  * r,
+            struct ggml_tensor  * sinks);
 
     // gated mix: cur - tanh(f)*cur + tanh(g)*msg, all [ne0, ne1, ne2] with contiguous rows (any row strides)
     GGML_API struct ggml_tensor * ggml_gate_mix(

@@ -659,3 +659,33 @@ kernel void kernel_gate_mix_f32(
         d[i] = (c[i] - tf*c[i]) + tg*m[i];
     }
 }
+
+// see ggml_rel_bias_table: threadgroups (bin chunk, head, token), one bin per thread
+kernel void kernel_rel_bias_table_f32(
+        constant ggml_metal_kargs_rel_bias_table & args,
+        device const char * bias,
+        device const char * r,
+        device const char * sinks,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int b = tgpig.x*ntg.x + tpitg.x;
+    const int h = tgpig.y;
+    const int t = tgpig.z;
+    if (b >= args.n_bins) {
+        return;
+    }
+
+    device const float * rr = (device const float *) (r + h*args.nb_r1 + t*args.nb_r2);
+    const float s = *(device const float *) (sinks + h*args.nb_s0 + t*args.nb_s1);
+
+    float v = 0.0f;
+    if (b < args.n_bins - 1) {
+        device const float * bb = (device const float *) (bias + b*args.nb_b1);
+        for (int k = 0; k < args.n_rel; ++k) {
+            v += bb[k]*rr[k];
+        }
+    }
+    ((device float *) (dst + h*args.nb1 + t*args.nb2))[b] = v - s;
+}

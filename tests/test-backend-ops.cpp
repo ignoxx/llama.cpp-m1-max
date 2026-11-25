@@ -2429,6 +2429,27 @@ struct test_l2_norm_clip : public test_case {
     }
 };
 
+// GGML_OP_REL_BIAS_TABLE
+struct test_rel_bias_table : public test_case {
+    const int64_t n_rel, n_ext, n_head, n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_rel, n_ext, n_head, n_tokens);
+    }
+
+    test_rel_bias_table(int64_t n_rel = 16, int64_t n_ext = 1024, int64_t n_head = 24, int64_t n_tokens = 1)
+        : n_rel(n_rel), n_ext(n_ext), n_head(n_head), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * bias  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_rel, n_ext);
+        ggml_tensor * r     = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, n_head, n_tokens);
+        ggml_tensor * sinks = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_tokens);
+        ggml_tensor * out = ggml_rel_bias_table(ctx, bias, r, sinks);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_GATE_MIX, g and f as halves of one [2*n, ...] tensor as in the graph
 struct test_gate_mix : public test_case {
     const std::array<int64_t, 3> ne;
@@ -11472,6 +11493,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 1));
+    test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 7));
+    test_cases.emplace_back(new test_rel_bias_table(5, 300, 3, 2));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 1}));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
     test_cases.emplace_back(new test_gate_mix({100, 7, 3}));

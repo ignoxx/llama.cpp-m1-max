@@ -91,6 +91,7 @@ void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
         const bool masked,
         struct ggml_tensor * dst);
+void ggml_compute_forward_rel_bias_table(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gate_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_ssm_conv_step(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);

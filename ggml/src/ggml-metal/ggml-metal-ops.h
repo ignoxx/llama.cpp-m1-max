@@ -75,6 +75,7 @@ int ggml_metal_op_ssm_conv          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_depth_mix         (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv_step     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gate_mix          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_rel_bias_table    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rwkv              (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gated_delta_net   (ggml_metal_op_t ctx, int idx);
