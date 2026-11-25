@@ -1942,12 +1942,13 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
 
     // few (token, query) pairs: split the output over more threadgroups so more GPU cores take part
     const int64_t n_pairs = cur->ne[1]*query->ne[1];
-    args.n_split = n_pairs >= 64 ? 1 : (int32_t) std::min<int64_t>(16, 64/n_pairs);
+    // (measured on M1 Max: 4 slices of 512 threads for one token and query)
+    args.n_split = n_pairs >= 16 ? 1 : (int32_t) std::min<int64_t>(4, 16/n_pairs);
 
     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, args.n_state);
 
-    const int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
-    const size_t smem = GGML_PAD((nth/32)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
+    const int nth = std::min(512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const size_t smem = GGML_PAD((nth/32 + 1)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);

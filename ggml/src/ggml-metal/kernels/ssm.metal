@@ -543,20 +543,22 @@ kernel void kernel_depth_mix_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float t_ss = 0.0f, t_cq = 0.0f;
-    float p[NS_MAX];
-    for (int g = 0; g < nsg; ++g) {
-        t_ss += shmem[g*n_acc + 0];
-        t_cq += shmem[g*n_acc + 1];
-    }
-    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+    // the first n_acc threads sum over the simdgroups, then every thread reads the n_acc totals
+    threadgroup float * tot = shmem + nsg*n_acc;
+    if (tiitg < n_acc) {
         float v = 0.0f;
-        if (i < ns) {
-            for (int g = 0; g < nsg; ++g) {
-                v += shmem[g*n_acc + 2 + i];
-            }
+        for (int g = 0; g < nsg; ++g) {
+            v += shmem[g*n_acc + tiitg];
         }
-        p[i] = v;
+        tot[tiitg] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float t_ss = tot[0];
+    const float t_cq = tot[1];
+    float p[NS_MAX];
+    FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {
+        p[i] = i < ns ? tot[2 + i] : 0.0f;
     }
 
     const float scale    = 1.0f/sqrt(t_ss/n_embd + args.eps);
@@ -683,8 +685,14 @@ kernel void kernel_rel_bias_table_f32(
     float v = 0.0f;
     if (b < args.n_bins - 1) {
         device const float * bb = (device const float *) (bias + b*args.nb_b1);
-        for (int k = 0; k < args.n_rel; ++k) {
-            v += bb[k]*rr[k];
+        if (args.n_rel % 4 == 0) {
+            for (int k = 0; k < args.n_rel; k += 4) {
+                v += dot(*(device const float4 *) (bb + k), *(device const float4 *) (rr + k));
+            }
+        } else {
+            for (int k = 0; k < args.n_rel; ++k) {
+                v += bb[k]*rr[k];
+            }
         }
     }
     ((device float *) (dst + h*args.nb1 + t*args.nb2))[b] = v - s;
