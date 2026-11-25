@@ -9894,9 +9894,10 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 struct test_flash_attn_ext_relpos_bias : public test_case {
     const int64_t hs, nh, gqa, kv, nb, n_bins;
     const ggml_type type_KV;
+    const bool holes; // some empty cells (as after a sequence removal), else a full causal cache
 
     std::string vars() override {
-        return VARS_TO_STR7(hs, nh, gqa, kv, nb, n_bins, type_KV);
+        return VARS_TO_STR8(hs, nh, gqa, kv, nb, n_bins, type_KV, holes);
     }
 
     double max_nmse_err() override {
@@ -9904,8 +9905,8 @@ struct test_flash_attn_ext_relpos_bias : public test_case {
     }
 
     test_flash_attn_ext_relpos_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7,
-                                    int64_t n_bins = 65, ggml_type type_KV = GGML_TYPE_F16)
-        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_bins(n_bins), type_KV(type_KV) {}
+                                    int64_t n_bins = 65, ggml_type type_KV = GGML_TYPE_F16, bool holes = true)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_bins(n_bins), type_KV(type_KV), holes(holes) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, 1);
@@ -9933,7 +9934,7 @@ struct test_flash_attn_ext_relpos_bias : public test_case {
                 // keys at their cell index, some cells empty; queries at the end of the cache (causal distances)
                 std::vector<int32_t> p(kv + nb);
                 for (int64_t i = 0; i < kv; ++i) {
-                    p[i] = i % 13 == 5 ? -1 : (int32_t) i;
+                    p[i] = holes && i % 13 == 5 ? -1 : (int32_t) i;
                 }
                 for (int64_t j = 0; j < nb; ++j) {
                     p[kv + j] = (int32_t) (kv - nb + j);
@@ -9944,7 +9945,7 @@ struct test_flash_attn_ext_relpos_bias : public test_case {
                 for (int64_t j = 0; j < nb; ++j) {
                     for (int64_t i = 0; i < kv; ++i) {
                         // causal, empty cells masked
-                        f[j*kv + i] = i > kv - nb + j || i % 13 == 5 ? -INFINITY : 0.0f;
+                        f[j*kv + i] = i > kv - nb + j || (holes && i % 13 == 5) ? -INFINITY : 0.0f;
                     }
                 }
                 std::vector<ggml_fp16_t> h(f.size());
@@ -14173,6 +14174,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
                     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 768, nb, 65, t));
                     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 2048, nb, 1025, t));
+                    test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 4096, nb, 1025, t, false));
                 }
             }
         }
@@ -14986,6 +14988,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // inkling 2 mini attention: 8 KV heads x 3, head 128, a 1024-query ubatch, plain vs indexed bias
     // the positions-mode bias at Inkling prefill shapes
     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 16384, 1024, 1025, GGML_TYPE_F16));
+    test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 16384, 1024, 1025, GGML_TYPE_F16, false));
     // GQA sharing probe: 24 q heads over 8 KV heads vs 24 KV heads, one query, 64K cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
