@@ -982,6 +982,7 @@ typedef struct {
     int32_t  n_rel;
     int32_t  n_bins;  // output rows, the last is the zero (padding) bin
     int32_t  n_head;
+    int32_t  n_head_tg; // heads per threadgroup
     uint64_t nb_b1;   // bias, per bin
     uint64_t nb_r1;   // r, per head
     uint64_t nb_r2;   //    per token

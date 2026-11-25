@@ -662,8 +662,73 @@ kernel void kernel_gate_mix_f32(
     }
 }
 
-// see ggml_rel_bias_table: threadgroups (bin chunk, head, token), one bin per thread
+// see ggml_rel_bias_table: threadgroups (bin chunk, token); a thread computes one bin for all heads, with the r of
+// the token in threadgroup memory, so each bias row is read once per token
 kernel void kernel_rel_bias_table_f32(
+        constant ggml_metal_kargs_rel_bias_table & args,
+        device const char * bias,
+        device const char * r,
+        device const char * sinks,
+        device       char * dst,
+        threadgroup  float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int b = tgpig.x*ntg.x + tpitg.x;
+    const int t = tgpig.z;
+    const int n_rel  = args.n_rel;
+    const int h0     = tgpig.y*args.n_head_tg;
+    const int n_head = min(args.n_head_tg, args.n_head - h0);
+
+    // r of the heads of this threadgroup, then their sinks
+    for (int i = tpitg.x; i < n_head*n_rel; i += ntg.x) {
+        const int h = h0 + i / n_rel;
+        shmem[i] = ((device const float *) (r + h*args.nb_r1 + t*args.nb_r2))[i % n_rel];
+    }
+    for (int h = tpitg.x; h < n_head; h += ntg.x) {
+        shmem[n_head*n_rel + h] = *(device const float *) (sinks + (h0 + h)*args.nb_s0 + t*args.nb_s1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (b >= args.n_bins) {
+        return;
+    }
+
+    const bool pad = b == args.n_bins - 1;
+    device const float * brow = (device const float *) (bias + (pad ? 0 : b)*args.nb_b1);
+
+    if (n_rel == 16) {
+        // the bias row in four float4 registers
+        const float4 z = 0.0f;
+        const float4 b0 = pad ? z : ((device const float4 *) brow)[0];
+        const float4 b1 = pad ? z : ((device const float4 *) brow)[1];
+        const float4 b2 = pad ? z : ((device const float4 *) brow)[2];
+        const float4 b3 = pad ? z : ((device const float4 *) brow)[3];
+        for (int h = 0; h < n_head; ++h) {
+            threadgroup const float4 * rr = (threadgroup const float4 *) (shmem + h*16);
+            const float v = dot(b0, rr[0]) + dot(b1, rr[1]) + dot(b2, rr[2]) + dot(b3, rr[3]);
+            ((device float *) (dst + (h0 + h)*args.nb1 + t*args.nb2))[b] = v - shmem[n_head*n_rel + h];
+        }
+        return;
+    }
+
+    float bb[32];
+    for (int k = 0; k < n_rel; ++k) {
+        bb[k] = pad ? 0.0f : brow[k];
+    }
+
+    for (int h = 0; h < n_head; ++h) {
+        threadgroup const float * rr = shmem + h*n_rel;
+        float v = 0.0f;
+        for (int k = 0; k < n_rel; ++k) {
+            v += bb[k]*rr[k];
+        }
+        ((device float *) (dst + (h0 + h)*args.nb1 + t*args.nb2))[b] = v - shmem[n_head*n_rel + h];
+    }
+}
+
+// the few-token layout: threadgroups (bin chunk, head, token), one bin per thread, no threadgroup memory
+kernel void kernel_rel_bias_table_tok_f32(
         constant ggml_metal_kargs_rel_bias_table & args,
         device const char * bias,
         device const char * r,

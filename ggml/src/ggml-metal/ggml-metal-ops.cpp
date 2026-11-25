@@ -1825,6 +1825,7 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
         /*.n_rel  =*/ (int32_t) bias->ne[0],
         /*.n_bins =*/ (int32_t) op->ne[0],
         /*.n_head =*/ (int32_t) op->ne[1],
+        /*.n_head_tg =*/ (int32_t) op->ne[1],
         /*.nb_b1  =*/ bias->nb[1],
         /*.nb_r1  =*/ r->nb[1],
         /*.nb_r2  =*/ r->nb[2],
@@ -1834,9 +1835,25 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
         /*.nb2    =*/ op->nb[2],
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib);
+    GGML_ASSERT(bias->ne[0] <= 32);
 
     const int nth = 256;
+
+    // few tokens: one bin per thread per head, without threadgroup memory
+    if (op->ne[2] < 16) {
+        auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib, true);
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias),  1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),     2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks), 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, op->ne[1], op->ne[2], nth, 1, 1);
+        return 1;
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib, false);
+    const size_t smem = GGML_PAD((op->ne[1]*bias->ne[0] + op->ne[1])*sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -1844,8 +1861,9 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),     2);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks), 3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, op->ne[1], op->ne[2], nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth, 1, 1);
 
     return 1;
 }

@@ -11496,6 +11496,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 1));
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 7));
     test_cases.emplace_back(new test_rel_bias_table(5, 300, 3, 2));
+    test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 20));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 1}));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
     test_cases.emplace_back(new test_gate_mix({100, 7, 3}));
@@ -14831,6 +14832,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 1));
+    test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 1024));
     test_cases.emplace_back(new test_depth_mix(2304, 1, 1, 8));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
 
