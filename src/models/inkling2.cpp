@@ -570,10 +570,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         };
         const bool taps_rev = !is_swa && rev.count(layer.attn_k_conv_proj) && rev.count(layer.attn_v_conv_proj);
 
-        ggml_tensor * Kcur = convolve(proj[3], layer.attn_k_conv,
-                is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_k_conv_proj), inputs[1]), state, history, recr, 0, taps_rev);
-        ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv,
-                is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_v_conv_proj), inputs[2]), state, history, recr, n_embd_k_gqa, taps_rev);
+        ggml_tensor * k_taps = is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_k_conv_proj), inputs[1]);
+        ggml_tensor * v_taps = is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_v_conv_proj), inputs[2]);
+        ggml_tensor * sinks  = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+
+        // all projections of the layer inputs next to each other in the graph: they are independent, so the GPU runs them
+        // in one concurrent phase instead of one per consumer chain (fewer barriers, decode)
+        for (ggml_tensor * t : { proj[0], proj[1], proj[2], proj[3], proj[4], k_taps, v_taps, sinks }) {
+            if (t) {
+                ggml_build_forward_expand(gf, t);
+            }
+        }
+
+        ggml_tensor * Kcur = convolve(proj[3], layer.attn_k_conv, k_taps, state, history, recr, 0, taps_rev);
+        ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv, v_taps, state, history, recr, n_embd_k_gqa, taps_rev);
         ggml_tensor * Rcur = proj[2];
 
         Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
@@ -590,8 +600,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Kcur, "Kcur", il);
         cb(Vcur, "Vcur", il);
         cb(Rcur, "Rcur", il);
-
-        ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         ggml_tensor * table;

@@ -200,12 +200,25 @@ static bool ggml_mem_ranges_add(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
 }
 
 static ggml_mem_range ggml_mem_range_from_tensor(const ggml_tensor * tensor, ggml_mem_range_type pt) {
-    // always use the base tensor
+    ggml_mem_range mr;
+
+    // an allocated view covers only the bytes it can touch, [data, data + nbytes): charging it the whole base tensor makes
+    // e.g. a one-token K/V cache write conflict with every other view of the cache (GGML_METAL_VIEW_RANGES_BASE: old behavior)
+    static const bool view_base = getenv("GGML_METAL_VIEW_RANGES_BASE") != nullptr;
+    if (tensor->view_src && tensor->buffer && tensor->data && !view_base) {
+        mr = {
+            /*.pb =*/ (uint64_t) tensor->buffer,
+            /*.p0 =*/ (uint64_t) tensor->data,
+            /*.p1 =*/ (uint64_t) tensor->data + ggml_nbytes(tensor),
+            /*.pt =*/ pt,
+        };
+        return mr;
+    }
+
+    // otherwise use the base tensor
     tensor = tensor->view_src ? tensor->view_src : tensor;
 
     GGML_ASSERT(!tensor->view_src);
-
-    ggml_mem_range mr;
 
     if (tensor->buffer) {
         // when the tensor is allocated, use the actual memory address range in the buffer
@@ -289,7 +302,8 @@ static bool ggml_mem_ranges_check(ggml_mem_ranges_t mrs, ggml_mem_range mr) {
             continue;
         }
 
-        if (mr.p0 < cmp.p1 && mr.p1 >= cmp.p0) {
+        // half-open ranges: touching end to end is not an overlap
+        if (mr.p0 < cmp.p1 && mr.p1 > cmp.p0) {
             if (mrs->debug > 2) {
                 GGML_LOG_DEBUG("%s: the %s range buf=%lld, [%lld, %lld) overlaps with a previous %s range buf=%lld, [%lld, %lld)\n",
                         __func__,

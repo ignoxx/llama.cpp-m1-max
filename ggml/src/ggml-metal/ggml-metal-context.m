@@ -646,6 +646,20 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
+            // GGML_METAL_TIMING=N: every N graphs print the average CPU encode time and GPU busy span per graph
+            static int timing_n = -1;
+            if (timing_n < 0) {
+                timing_n = getenv("GGML_METAL_TIMING") ? atoi(getenv("GGML_METAL_TIMING")) : 0;
+            }
+            const int64_t t_enc_start = ggml_time_us();
+            __block double gpu_start = 1e30, gpu_end = 0.0;
+            __block int    n_done = 0;
+            int n_chunks = 0;
+            static double acc_enc = 0, acc_gpu = 0, acc_wall = 0;
+            static int    acc_n = 0;
+            static int64_t t_prev_start = 0;
+            static int64_t n_barriers_prev = 0;
+
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
                 int i1 = i0;
@@ -672,6 +686,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_free(ctx_op);
 
+                if (timing_n > 0) {
+                    ++n_chunks;
+                    [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                        @synchronized (ctx->cmd_bufs_ext) {
+                            gpu_start = MIN(gpu_start, cb.GPUStartTime);
+                            gpu_end   = MAX(gpu_end,   cb.GPUEndTime);
+                            ++n_done;
+                        }
+                    }];
+                }
+
                 [cmd_buf commit];
 
                 // checked and released by ggml_metal_synchronize
@@ -680,6 +705,23 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 ctx->cmd_buf_last = cmd_buf;
 
                 i0 = i1;
+            }
+
+            if (timing_n > 0) {
+                const int64_t t_enc = ggml_time_us() - t_enc_start;
+                [ctx->cmd_buf_last waitUntilCompleted];
+                while (true) { @synchronized (ctx->cmd_bufs_ext) { if (n_done == n_chunks) break; } }
+                acc_enc  += t_enc;
+                acc_gpu  += (gpu_end - gpu_start)*1e6;
+                acc_wall += t_prev_start ? (double) (t_enc_start - t_prev_start) : 0.0;
+                t_prev_start = t_enc_start;
+                if (++acc_n == timing_n) {
+                    const int64_t nb = ggml_metal_op_n_barriers();
+                    GGML_LOG_INFO("metal timing: %d graphs, %d nodes: CPU encode %.0f us, GPU busy %.0f us, graph-to-graph %.0f us, %.0f barriers/graph\n",
+                            acc_n, gf->n_nodes, acc_enc/acc_n, acc_gpu/acc_n, acc_wall/(acc_n - 1), (double) (nb - n_barriers_prev)/acc_n);
+                    n_barriers_prev = nb;
+                    acc_enc = acc_gpu = acc_wall = 0; acc_n = 0; t_prev_start = 0;
+                }
             }
 
             return GGML_STATUS_SUCCESS;
