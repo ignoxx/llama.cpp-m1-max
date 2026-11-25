@@ -1,6 +1,8 @@
 #include "ggml-metal-tuning.h"
 
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 
@@ -1140,6 +1142,14 @@ static const fa_vec_cfg_t * find_cfg(const fa_vec_entry_t * tbl, size_t n, const
 fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11, int64_t ne01) {
     if (g_override_set) {
         return g_override_cfg;
+    }
+
+    // tuning experiments: GGML_METAL_FA_VEC_CFG="<queries per simdgroup>,<ne>"
+    if (const char * env = getenv("GGML_METAL_FA_VEC_CFG")) {
+        int q = 1, ne = 1;
+        if (sscanf(env, "%d,%d", &q, &ne) == 2) {
+            return { (int8_t) q, (int8_t) ne };
+        }
     }
 
     const fa_vec_cfg_t baseline = fa_vec_baseline_cfg(dk, dv);

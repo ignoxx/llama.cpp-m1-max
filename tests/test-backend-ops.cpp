@@ -15008,6 +15008,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // the positions-mode bias at Inkling prefill shapes
     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 16384, 1024, 1025, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 16384, 1024, 1025, GGML_TYPE_F16, false));
+    // inkling 2 mini decode attention at long context: one token, 128K keys (the KV of one full-attention layer is
+    // 512 MB in f16, far past the system cache, so this streams from DRAM like the model)
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 131072, 1, 1025, t, false));
+        // the same without the bias (plain mask)
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0, 0, GGML_PREC_F32, t, t));
+    }
     // GQA sharing probe: 24 q heads over 8 KV heads vs 24 KV heads, one query, 64K cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
