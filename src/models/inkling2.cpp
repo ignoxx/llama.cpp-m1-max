@@ -257,7 +257,8 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    // [n_embd, n_queries, n_tokens], as ggml_depth_mix
+    return ggml_cont(ctx0, ggml_permute(ctx0, ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))), 1, 0, 2, 3));
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -379,8 +380,8 @@ ggml_tensor * llama_model_inkling2::graph::control_qkv(ggml_tensor * const input
     } else {
         cur = ggml_concat(ctx0, ggml_concat(ctx0, inputs[0], inputs[1], 2), inputs[2], 2);
     }
-    ggml_tensor * message = ggml_view_3d(ctx0, messages, 3, n_embd, n_tokens, messages->nb[1], messages->nb[2], LOOP_CTRL_Q*messages->nb[0]);
-    message = ggml_cont(ctx0, ggml_permute(ctx0, message, 2, 0, 1, 3));
+    ggml_tensor * message = ggml_view_3d(ctx0, messages, n_embd, 3, n_tokens, messages->nb[1], messages->nb[2], LOOP_CTRL_Q*messages->nb[1]);
+    message = n_tokens == 1 ? ggml_reshape_3d(ctx0, message, n_embd, 1, 3) : ggml_cont(ctx0, ggml_permute(ctx0, message, 0, 2, 1, 3));
 
     // [norm(cur); norm(message)] per controller and token: [2*n_embd, n_tokens, 3]
     ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_4d(ctx0, cur, n_embd, 1, n_tokens, 3), ggml_reshape_4d(ctx0, message, n_embd, 1, n_tokens, 3), 1);
@@ -437,7 +438,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        ggml_tensor * m = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]);
+        return n_tokens == 1 ? m : ggml_cont(ctx0, m);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -451,7 +453,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+            ggml_tensor * v = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]);
+            inputs[j] = n_tokens == 1 || mixed->ne[1] == 1 ? v : ggml_cont(ctx0, v);
         }
     }
 

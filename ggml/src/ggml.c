@@ -5807,7 +5807,7 @@ struct ggml_tensor * ggml_depth_mix(
         GGML_ASSERT(states->ne[1] < 64);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, query->ne[1], cur->ne[0], cur->ne[1]);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], query->ne[1], cur->ne[1]);
 
     ggml_set_op_params_f32(result, 0, eps);
 
