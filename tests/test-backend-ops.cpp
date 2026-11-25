@@ -14969,6 +14969,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_depth_mix(2304, 1, 1, 8));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
 
+    // inkling 2 mini expert prefill: a 512-token batch, 8 of 128 experts per token
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 512, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 128, 8, false, 2304, 512, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, 512, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 512, 1152));
+
     // DRAM-bound: all 128 experts per call (no reuse across runs in the 48 MB system cache), and the 201K-row Q8_0 output head
     for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 128, false, 2304, 1, 2304));
