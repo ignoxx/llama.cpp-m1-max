@@ -1021,6 +1021,7 @@ typedef struct {
     uint64_t nb_s2;
     float    eps;
     int32_t  n_split; // output slices per (token, query)
+    int32_t  n_tokens;
 } ggml_metal_kargs_depth_mix;
 
 typedef struct {

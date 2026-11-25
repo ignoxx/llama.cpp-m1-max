@@ -1959,6 +1959,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
         /*.nb_s2   =*/ states ? states->nb[2] : 0,
         /*.eps     =*/ ggml_get_op_params_f32(op, 0),
         /*.n_split =*/ 1,
+        /*.n_tokens =*/ (int32_t) cur->ne[1],
     };
 
     // few (token, query) pairs: split the output over more threadgroups so more GPU cores take part

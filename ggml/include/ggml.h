@@ -2335,8 +2335,8 @@ extern "C" {
 
     // attention over depth (Inkling 2 block attention residuals), for each token t and query j:
     //   states = [rms_norm(cur[:, t]), states[:, 0, t], ..., states[:, n-1, t]]  (states are already normalized, may be NULL)
-    //   p = softmax(states^T query[:, j] / sqrt(n_embd)),  result[:, j, t] = states p
-    // cur [n_embd, n_tokens], query [n_embd, n_query], states [n_embd, n, n_tokens] -> result [n_embd, n_query, n_tokens]
+    //   p = softmax(states^T query[:, j] / sqrt(n_embd)),  result[:, t, j] = states p
+    // cur [n_embd, n_tokens], query [n_embd, n_query], states [n_embd, n, n_tokens] -> result [n_embd, n_tokens, n_query]
     GGML_API struct ggml_tensor * ggml_depth_mix(
             struct ggml_context * ctx,
             struct ggml_tensor  * cur,

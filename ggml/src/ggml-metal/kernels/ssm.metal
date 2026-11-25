@@ -583,7 +583,7 @@ kernel void kernel_depth_mix_f32(
     }
     const float inv_sum = 1.0f/sum;
 
-    device float * d = (device float *) dst + ((int64_t) t*args.n_query + j)*n_embd;
+    device float * d = (device float *) dst + ((int64_t) j*args.n_tokens + t)*n_embd;
     for (int e = e0 + tiitg; e < e1; e += ntg) {
         float v = p_c*(c[e]*scale);
         FOR_UNROLL (int i = 0; i < NS_MAX; ++i) {

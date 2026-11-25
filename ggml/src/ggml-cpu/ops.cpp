@@ -10283,7 +10283,7 @@ void ggml_compute_forward_depth_mix(
                 sum += p[i];
             }
 
-            float * d = (float *) ((char *) dst->data + j*dst->nb[1] + t*dst->nb[2]);
+            float * d = (float *) ((char *) dst->data + t*dst->nb[1] + j*dst->nb[2]);
             for (int64_t e = 0; e < n_embd; ++e) {
                 float acc = 0.0f;
                 for (int64_t i = 0; i <= n_state; ++i) {
