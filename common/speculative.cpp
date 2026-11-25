@@ -1821,6 +1821,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
+        // the draft may score a padded vocabulary (Inkling 2: 201024 rows, the target keeps its unpadded tokens): a draft
+        // ends at its first token the target cannot take
+        const llama_token n_vocab_tgt = params.ctx_tgt ? llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(params.ctx_tgt))) : 0;
+
         batch.clear();
 
         // build one batch holding every drafting sequence's noise block into a single decode
@@ -1933,6 +1937,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
+                }
+                if (n_vocab_tgt > 0 && (llama_token) row[predecessor] >= n_vocab_tgt) {
+                    if (sample) {
+                        dp.result_q->pop_back();
+                    }
+                    break;
                 }
                 result.push_back((llama_token) row[predecessor]);
             }

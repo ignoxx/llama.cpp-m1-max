@@ -265,6 +265,16 @@ ggml_tensor * llama_model_dflash::build_inject_inp(llm_graph_context & g, const 
     return g.build_norm(inp_g, model.output_norm_enc, nullptr, LLM_NORM_RMS, -1);
 }
 
+// true for DFlash2 drafts of an Inkling 2 target (selector_softcap_mode "after_correction"): the selector scores, not the
+// candidate logits, get the final logit softcap
+bool llama_model_dflash::softcap_after_correction(const llm_graph_context & g) {
+    if (!g.cparams.ctx_other) {
+        return false;
+    }
+    const auto arch = llama_get_model(g.cparams.ctx_other)->arch;
+    return arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP;
+}
+
 // tok_embd from the target model (shared via ctx_other) when the draft has none
 ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, const llama_model & model) {
     if (model.tok_embd) {
@@ -416,6 +426,14 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
     ggml_tensor * inpL = model.dspark_fuse ? build_inkling2_embd(inp_tokens) :
                                           ggml_get_rows(ctx0, get_tok_embd(*this, model), inp_tokens);
+    // an Inkling 2 target normalizes its token embeddings (tok_norm) before its first layer, and its DFlash2 drafts are
+    // trained on the normalized embeddings (anchor and mask rows alike)
+    if (!model.dspark_fuse && cparams.ctx_other) {
+        const auto & target = *llama_get_model(cparams.ctx_other);
+        if ((target.arch == LLM_ARCH_INKLING2 || target.arch == LLM_ARCH_INKLING2_LOOP) && target.tok_norm) {
+            inpL = ggml_mul(ctx0, ggml_rms_norm(ctx0, inpL, target.hparams.f_norm_rms_eps), target.tok_norm);
+        }
+    }
     if (hparams.f_embedding_scale != 0.0f) {
         inpL = ggml_scale(ctx0, inpL, hparams.f_embedding_scale);
     }
@@ -533,7 +551,8 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
         if (hparams.f_logit_scale != 0.0f) {
             cur = ggml_scale(ctx0, cur, hparams.f_logit_scale);
         }
-        if (hparams.f_final_logit_softcapping > 0.0f) {
+        // Inkling 2's DFlash2 softcaps the selector scores after the correction instead (see build_dflash2_selector)
+        if (hparams.f_final_logit_softcapping > 0.0f && !llama_model_dflash::softcap_after_correction(*this)) {
             cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
             cur = ggml_tanh(ctx0, cur);
             cur = ggml_scale(ctx0, cur, hparams.f_final_logit_softcapping);

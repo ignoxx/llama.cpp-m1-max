@@ -889,6 +889,11 @@ class DFlashModel(Qwen3Model):
         if target_cls is not type(self):
             if target_arch == "NemotronHForCausalLM":
                 setattr(self, "is_moe", "num_experts_per_tok" in target_hparams)
+            # vocab handlers that read the special token ids from the hparams (e.g. Inkling 2) need the target's:
+            # the draft's config may leave them null
+            for key in ("eos_token_id", "bos_token_id", "pad_token_id"):
+                if self.hparams.get(key) is None and target_hparams.get(key) is not None:
+                    self.hparams[key] = target_hparams[key]
             target_cls.set_vocab(self)  # ty: ignore[missing-attribute]
         else:
             super().set_vocab()
@@ -942,7 +947,10 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            extract_layer_ids = [i + 1 for i in target_layer_ids]
+            # layer input i + 1 is layer i's output; a tap at num_target_layers (Inkling 2: "48" of 48 visits) is the final
+            # hidden state, which the target graph keeps at layer input index n_layer
+            n_target = dflash_config.get("num_target_layers", self.hparams.get("num_target_layers"))
+            extract_layer_ids = [min(i + 1, n_target) if n_target else i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
