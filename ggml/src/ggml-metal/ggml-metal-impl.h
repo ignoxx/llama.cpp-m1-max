@@ -99,6 +99,14 @@
 #define N_R0_IQ4_NL 8
 #define N_SG_IQ4_NL 2
 
+// expert matvec (mul_mv_id): rows per row group, lanes along K per row group (16/N_LK row groups per simdgroup)
+#ifndef N_R0_IQ4_NL_ID
+#define N_R0_IQ4_NL_ID 4
+#endif
+#ifndef N_LK_IQ4_NL_ID
+#define N_LK_IQ4_NL_ID 4
+#endif
+
 #define N_R0_IQ4_XS 2
 #define N_SG_IQ4_XS 2
 

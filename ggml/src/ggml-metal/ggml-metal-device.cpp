@@ -1634,7 +1634,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_IQ4_NL:
             {
                 nsg = N_SG_IQ4_NL;
-                nr0 = N_R0_IQ4_NL;
+                nr0 = N_R0_IQ4_NL_ID*(16/N_LK_IQ4_NL_ID); // rows per simdgroup
                 smem = 32*sizeof(float);
             } break;
         case GGML_TYPE_IQ4_XS:

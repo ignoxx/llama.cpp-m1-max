@@ -14976,6 +14976,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_0,   GGML_TYPE_F32, 128, 8, false, 2304, 512, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, 512, 2304));
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 512, 1152));
+    // inkling 2 mini expert decode: one token, 8 of 128 experts (gate_up [2304 -> 2304], down [1152 -> 2304]; Q8_0 in layers 20-23)
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 1, 1152));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q8_0,   GGML_TYPE_F32, 128, 8, false, 2304, 1, 2304));
 
     // DRAM-bound: all 128 experts per call (no reuse across runs in the 48 MB system cache), and the 201K-row Q8_0 output head
     for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
