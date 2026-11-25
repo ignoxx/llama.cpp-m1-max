@@ -154,6 +154,9 @@
 #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
 #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
 
+// most workgroups (KV splits) of a vec FA call (a multiple of 32); sizes the temp buffer
+#define GGML_METAL_FA_VEC_NWG_MAX 128
+
 #define OP_LIGHTNING_INDEXER_DK    128
 #define OP_LIGHTNING_INDEXER_NHPTG   8
 #define OP_LIGHTNING_INDEXER_NKPSG   8

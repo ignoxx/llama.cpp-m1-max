@@ -14192,6 +14192,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 4096, nb, 1025, t, false));
                 }
             }
+            // long decode (the Metal vec kernel splits the keys into 128 workgroups past 64K keys)
+            for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 65536, 1, 1025, t, false));
+            }
         }
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));

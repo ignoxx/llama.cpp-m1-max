@@ -373,17 +373,28 @@ kernel void kernel_flash_attn_ext_vec_reduce(
 
     const uint64_t rid = tgpig;
 
-    const short iwg = tiisg;
+    // NWG is a multiple of 32 (at most 32*NWL_MAX): lane l folds the workgroups l, l + 32, ...; up to 32 simdgroups
+    constexpr short NWL_MAX = 4;
+    const short NWL   = NWG/32;
+    const short NSG_R = NWG < 32 ? NWG : 32;
 
     device const float  * ss    = (device const float  *) htmp + (uint64_t)args.nrows*DV*NWG;
 
-    float S = ss[rid*(2*NWG) + 2*iwg + 0];
-    float M = ss[rid*(2*NWG) + 2*iwg + 1];
+    float Mw[NWL_MAX];
+    float m = -INFINITY;
+    for (short j = 0; j < NWL; ++j) {
+        Mw[j] = ss[rid*(2*NWG) + 2*(tiisg + 32*j) + 1];
+        m = max(m, Mw[j]);
+    }
+    m = simd_max(m);
 
-    const float m  = simd_max(M);
-    const float ms = exp(M - m);
-
-    S = simd_sum(S*ms);
+    float msw[NWL_MAX];
+    float S = 0.0f;
+    for (short j = 0; j < NWL; ++j) {
+        msw[j] = exp(Mw[j] - m);
+        S += ss[rid*(2*NWG) + 2*(tiisg + 32*j) + 0]*msw[j];
+    }
+    S = simd_sum(S);
     S = S == 0.0f ? 0.0f : 1.0f/S;
 
     const short DV4 = DV/4;
@@ -391,10 +402,14 @@ kernel void kernel_flash_attn_ext_vec_reduce(
     device const float4 * htmp4 = (device const float4 *) htmp + rid*DV4*NWG;
     device       float4 * dst4  = (device       float4 *) dst  + rid*DV4;
 
-    for (short i = sgitg; i < DV4; i += NWG) {
-        const float4 v = simd_sum(htmp4[i*NWG + iwg]*ms);
+    for (short i = sgitg; i < DV4; i += NSG_R) {
+        float4 v = 0.0f;
+        for (short j = 0; j < NWL; ++j) {
+            v += htmp4[i*NWG + tiisg + 32*j]*msw[j];
+        }
+        v = simd_sum(v);
 
-        if (iwg == 0) {
+        if (tiisg == 0) {
             dst4[i] = v*S;
         }
     }

@@ -4042,7 +4042,7 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     // note: always reserve the temp buffer to avoid graph reallocations
     //if (ggml_metal_op_flash_attn_ext_use_vec(op)) {
     if (true) {
-        const int64_t nwg = 32;
+        const int64_t nwg = GGML_METAL_FA_VEC_NWG_MAX;
         const int64_t ne01_max = std::min(ne01, 32);
 
         // temp buffer for writing the results from each workgroup
@@ -4830,7 +4830,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 }
             }
         } else {
-            nwg = 32;
+            // more KV splits for long f16 caches (M1 Max, 128K keys: 2.03 -> 1.98 ms per layer); q8_0 measured slower
+            const bool kv_f16 = use_kv_f16 || op->src[1]->type == GGML_TYPE_F16;
+            nwg = kv_f16 && ne11_attn >= 65536 ? GGML_METAL_FA_VEC_NWG_MAX : 32;
             nsg = 1;
             while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
                 nsg *= 2;
@@ -4944,7 +4946,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
                 ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
 
-                ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*nwg, 1, 1);
+                ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*std::min(nwg, 32), 1, 1);
             }
         }
     }
