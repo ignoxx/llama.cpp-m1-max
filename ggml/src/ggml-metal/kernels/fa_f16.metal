@@ -294,12 +294,16 @@ kernel void kernel_flash_attn_ext_steel(
 
             S = S*f + sum;
 
-            // O = O*f + P*V
-            FOR_UNROLL (short d = 0; d < DV8; ++d) {
-                thread auto & oe = mo[d].thread_elements();
-                oe[0] *= f;
-                oe[1] *= f;
+            // O = O*f + P*V (the rescale is skipped while no row max of the simdgroup moved)
+            if (!simd_all(f == 1.0f)) {
+                FOR_UNROLL (short d = 0; d < DV8; ++d) {
+                    thread auto & oe = mo[d].thread_elements();
+                    oe[0] *= f;
+                    oe[1] *= f;
+                }
+            }
 
+            FOR_UNROLL (short d = 0; d < DV8; ++d) {
                 FOR_UNROLL (short c = 0; c < KB8; ++c) {
                     simdgroup_half8x8 mv;
                     simdgroup_load(mv, sv + 8*c*LDV + 8*d, LDV);
