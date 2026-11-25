@@ -271,7 +271,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_tensor * history,
         llm_graph_input_rs * inp,
         int64_t offset,
-        bool taps_rev) {
+        bool taps_rev,
+        ggml_tensor * residual) {
     const int64_t n_conv       = hparams.n_shortconv_l_cache;
     const int64_t n_channels   = cur->ne[0];
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
@@ -293,7 +294,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
             w = ggml_reshape_2d(ctx0, w, n_conv, n_channels);
         }
 
-        ggml_tensor * res = ggml_ssm_conv_step(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w);
+        // the residual in the same kernel (the post convolutions, whose output scale is in the weights)
+        ggml_tensor * res = ggml_ssm_conv_step(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, dynamic ? nullptr : residual);
 
         const size_t row_size = state->nb[1];
         ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, 1, row_size,
@@ -301,7 +303,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_2d(ctx0, res, (n_conv - 1)*n_channels, 1, res->nb[1], n_channels*ggml_element_size(res)), cell));
 
         ggml_tensor * out = ggml_view_2d(ctx0, res, n_channels, 1, res->nb[1], 0);
-        return has_dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
+        if (has_dynamic) {
+            out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
+            return residual ? ggml_add(ctx0, residual, out) : out;
+        }
+        return out;
     }
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
@@ -343,10 +349,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     if (is_folded) {
         // the residual is in the weights, and the scale too without dynamic taps
-        return has_dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
+        out = has_dynamic ? ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1)) : out;
+        return residual ? ggml_add(ctx0, residual, out) : out;
     }
 
-    return ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((has_dynamic ? 2 : 1)*n_conv + 1));
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((has_dynamic ? 2 : 1)*n_conv + 1));
+    return residual ? ggml_add(ctx0, residual, out) : out;
 }
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
@@ -539,15 +547,16 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
-        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
+        // the first layer of each block starts a new residual stream, the other layers add it here
+        const bool block_start = ip % hparams.attn_res_block_size == 0;
+        cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, false,
+                block_start ? nullptr : inpSA);
         cb(cur, "attn_out", il);
     }
 
     // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
     if (ip % hparams.attn_res_block_size == 0) {
         blocks.push_back(inpSA);
-    } else {
-        cur = ggml_add(ctx0, inpSA, cur);
     }
 
     ggml_tensor * ffn_inp = cur;
@@ -575,10 +584,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
 
-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd);
-    cb(cur, "ffn_out", il);
-
-    cur = ggml_add(ctx0, ffn_inp, cur);
+    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, false, ffn_inp);
     cb(cur, "l_out", il);
 
     return cur;

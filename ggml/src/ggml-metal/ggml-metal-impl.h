@@ -1007,6 +1007,8 @@ typedef struct {
     uint64_t nb_x1;    // cur, per seq
     uint64_t nb_c1;    // weights, per channel
     uint64_t nb1;      // dst, per seq
+    int32_t  has_res;  // add the residual to y
+    uint64_t nb_r1;    // residual, per seq
 } ggml_metal_kargs_ssm_conv_step;
 
 typedef struct {

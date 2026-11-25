@@ -2479,10 +2479,12 @@ struct test_ssm_conv_step : public test_case {
     const int64_t n_seqs;
 
     std::string vars() override {
-        return VARS_TO_STR3(n, d_inner, n_seqs);
+        return VARS_TO_STR4(n, d_inner, n_seqs, res);
     }
 
-    test_ssm_conv_step(int64_t n = 4, int64_t d_inner = 2304, int64_t n_seqs = 1) : n(n), d_inner(d_inner), n_seqs(n_seqs) {}
+    const bool res;
+
+    test_ssm_conv_step(int64_t n = 4, int64_t d_inner = 2304, int64_t n_seqs = 1, bool res = false) : n(n), d_inner(d_inner), n_seqs(n_seqs), res(res) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // past as a channel slice of a wider state history, as in the graph
@@ -2490,7 +2492,8 @@ struct test_ssm_conv_step : public test_case {
         ggml_tensor * past = ggml_view_3d(ctx, hist, n - 1, d_inner, n_seqs, hist->nb[1], hist->nb[2], d_inner*hist->nb[1]);
         ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_seqs);
         ggml_tensor * c    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
-        ggml_tensor * out  = ggml_ssm_conv_step(ctx, past, cur, c);
+        ggml_tensor * r    = res ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_seqs) : nullptr;
+        ggml_tensor * out  = ggml_ssm_conv_step(ctx, past, cur, c, r);
         ggml_set_name(out, "out");
         return out;
     }
@@ -11572,6 +11575,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs));
         test_cases.emplace_back(new test_ssm_conv_step(3, 1024, n_seqs));
         test_cases.emplace_back(new test_ssm_conv_step(6, 37, n_seqs));
+        test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs, true));
     }
 
     for (bool with_mul : {false, true}) {

@@ -5771,7 +5771,8 @@ struct ggml_tensor * ggml_ssm_conv_step(
         struct ggml_context * ctx,
         struct ggml_tensor  * past,
         struct ggml_tensor  * cur,
-        struct ggml_tensor  * c) {
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * residual) {
     const int64_t n       = c->ne[0];
     const int64_t d_inner = c->ne[1];
     const int64_t n_seqs  = past->ne[2];
@@ -5782,10 +5783,15 @@ struct ggml_tensor * ggml_ssm_conv_step(
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n*d_inner, n_seqs);
 
+    if (residual) {
+        GGML_ASSERT(residual->type == GGML_TYPE_F32 && residual->nb[0] == sizeof(float) && residual->ne[0] == d_inner && ggml_nrows(residual) == n_seqs);
+    }
+
     result->op     = GGML_OP_SSM_CONV_STEP;
     result->src[0] = past;
     result->src[1] = cur;
     result->src[2] = c;
+    result->src[3] = residual;
 
     return result;
 }

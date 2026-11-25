@@ -602,6 +602,7 @@ kernel void kernel_ssm_conv_step_f32(
         device const char * cur,
         device const char * c,
         device       char * dst,
+        device const char * res,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -625,7 +626,7 @@ kernel void kernel_ssm_conv_step_f32(
         sumf += p[k]*cw[k];
     }
     sumf += x*cw[n - 1];
-    y[r] = sumf;
+    y[r] = args.has_res ? sumf + ((device const float *) (res + s*args.nb_r1))[r] : sumf;
 
     for (int k = 0; k < n - 2; ++k) {
         st[k] = p[k + 1];

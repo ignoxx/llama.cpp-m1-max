@@ -2363,11 +2363,13 @@ extern "C" {
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]
     // result [d_inner + (n-1)*d_inner, n_seqs]: y, then the next past (the last n-1 window values of each channel)
+    // residual, if set ([d_inner, n_seqs] with contiguous rows), is added to y
     GGML_API struct ggml_tensor * ggml_ssm_conv_step(
             struct ggml_context * ctx,
             struct ggml_tensor  * past,
             struct ggml_tensor  * cur,
-            struct ggml_tensor  * c);
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * residual);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,

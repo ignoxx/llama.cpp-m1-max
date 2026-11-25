@@ -10198,6 +10198,7 @@ void ggml_compute_forward_ssm_conv_step(
     const ggml_tensor * past = dst->src[0];
     const ggml_tensor * cur  = dst->src[1];
     const ggml_tensor * c    = dst->src[2];
+    const ggml_tensor * res  = dst->src[3];
 
     const int64_t n       = c->ne[0];
     const int64_t d_inner = c->ne[1];
@@ -10217,7 +10218,7 @@ void ggml_compute_forward_ssm_conv_step(
                 sumf += p[k]*cw[k];
             }
             sumf += x[r]*cw[n - 1];
-            y[r] = sumf;
+            y[r] = res ? sumf + ((const float *) ((const char *) res->data + s*res->nb[1]))[r] : sumf;
 
             for (int64_t k = 0; k < n - 2; ++k) {
                 st[r*(n - 1) + k] = p[k + 1];
