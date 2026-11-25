@@ -14978,6 +14978,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, 1, 2304, {1, 1}, {1, 1}));
 
     // inkling 2 mini attention: 8 KV heads x 3, head 128, a 1024-query ubatch, plain vs indexed bias
+    // the positions-mode bias at Inkling prefill shapes
+    test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 16384, 1024, 1025, GGML_TYPE_F16));
     // GQA sharing probe: 24 q heads over 8 KV heads vs 24 KV heads, one query, 64K cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
