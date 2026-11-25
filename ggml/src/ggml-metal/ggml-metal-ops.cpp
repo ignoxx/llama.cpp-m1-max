@@ -2028,6 +2028,8 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
         /*.nb1     =*/ op->nb[1],
         /*.has_res =*/ op->src[3] != nullptr,
         /*.nb_r1   =*/ op->src[3] ? op->src[3]->nb[1] : 0,
+        /*.has_sto =*/ op->src[4] != nullptr,
+        /*.nb_s1   =*/ op->src[4] ? op->src[4]->nb[1] : 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_step(lib);
@@ -2041,6 +2043,7 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(c),    3);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3] ? op->src[3] : op), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4] ? op->src[4] : op), 6);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, (c->ne[1] + nth - 1)/nth, past->ne[2], 1, nth, 1, 1);
 

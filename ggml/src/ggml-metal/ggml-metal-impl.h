@@ -1056,6 +1056,8 @@ typedef struct {
     uint64_t nb1;      // dst, per seq
     int32_t  has_res;  // add the residual to y
     uint64_t nb_r1;    // residual, per seq
+    int32_t  has_sto;  // write the next past to the state_out buffer instead of after y
+    uint64_t nb_s1;    // state_out, per seq
 } ggml_metal_kargs_ssm_conv_step;
 
 typedef struct {

@@ -603,6 +603,7 @@ kernel void kernel_ssm_conv_step_f32(
         device const char * c,
         device       char * dst,
         device const char * res,
+        device       char * sto,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
@@ -617,7 +618,7 @@ kernel void kernel_ssm_conv_step_f32(
     device const float * p  = (device const float *) (past + r*args.nb_p1 + s*args.nb_p2);
     device const float * cw = (device const float *) (c    + r*args.nb_c1);
     device       float * y  = (device       float *) (dst  + s*args.nb1);
-    device       float * st = y + args.d_inner + r*(n - 1);
+    device       float * st = (args.has_sto ? (device float *) (sto + s*args.nb_s1) : y + args.d_inner) + r*(n - 1);
 
     const float x = ((device const float *) (cur + s*args.nb_x1))[r];
 

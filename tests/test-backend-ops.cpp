@@ -2524,12 +2524,14 @@ struct test_ssm_conv_step : public test_case {
     const int64_t n_seqs;
 
     std::string vars() override {
-        return VARS_TO_STR4(n, d_inner, n_seqs, res);
+        return VARS_TO_STR5(n, d_inner, n_seqs, res, sto);
     }
 
     const bool res;
+    const bool sto; // write the next past into a separate state tensor (ggml_ssm_conv_step_to)
 
-    test_ssm_conv_step(int64_t n = 4, int64_t d_inner = 2304, int64_t n_seqs = 1, bool res = false) : n(n), d_inner(d_inner), n_seqs(n_seqs), res(res) {}
+    test_ssm_conv_step(int64_t n = 4, int64_t d_inner = 2304, int64_t n_seqs = 1, bool res = false, bool sto = false)
+        : n(n), d_inner(d_inner), n_seqs(n_seqs), res(res), sto(sto) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // past as a channel slice of a wider state history, as in the graph
@@ -2538,6 +2540,15 @@ struct test_ssm_conv_step : public test_case {
         ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_seqs);
         ggml_tensor * c    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
         ggml_tensor * r    = res ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_seqs) : nullptr;
+        if (sto) {
+            // the state as a row slice of a wider cache; compare y and the written state
+            ggml_tensor * cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3*(n - 1)*d_inner, n_seqs);
+            ggml_tensor * cell  = ggml_view_2d(ctx, cache, (n - 1)*d_inner, n_seqs, cache->nb[1], (n - 1)*d_inner*sizeof(float));
+            ggml_tensor * y     = ggml_ssm_conv_step_to(ctx, past, cur, c, r, cell);
+            ggml_tensor * out   = ggml_concat(ctx, y, cell, 0);
+            ggml_set_name(out, "out");
+            return out;
+        }
         ggml_tensor * out  = ggml_ssm_conv_step(ctx, past, cur, c, r);
         ggml_set_name(out, "out");
         return out;
@@ -11628,6 +11639,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int64_t n_seqs : {1, 3}) {
         test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs));
+    for (bool res : {false, true}) {
+        test_cases.emplace_back(new test_ssm_conv_step(4, 2304, 1, res, true));
+        test_cases.emplace_back(new test_ssm_conv_step(4, 1024, 2, res, true));
+    }
         test_cases.emplace_back(new test_ssm_conv_step(3, 1024, n_seqs));
         test_cases.emplace_back(new test_ssm_conv_step(6, 37, n_seqs));
         test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs, true));
@@ -15006,6 +15021,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, kv, nb, 1, 1025, false, true, GGML_TYPE_F16));
         }
     }
+
+    // inkling 2 mini dense decode projections from DRAM: 16 different matrices per op (120+ MB, past the 48 MB SLC, like the
+    // model where every layer reads its own weights) - a single repeated matrix stays cached and overstates the speed
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{3072, 2304}, {2304, 3072}, {1024, 2304}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, mk.first, 1, mk.second, {16, 1}, {1, 1}));
+    }
+    // inkling 2 mini expert decode from DRAM: 16 layers' worth of experts
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128*16, 8*16, false, 2304, 1, 2304));
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128*16, 8*16, false, 2304, 1, 1152));
 
     // inkling 2 mini experts (gate_up 2304 -> 2304, down 1152 -> 2304), 128 experts, top-8
     for (int bs : {1, 2, 4, 8}) {

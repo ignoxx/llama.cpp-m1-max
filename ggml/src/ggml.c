@@ -5838,6 +5838,16 @@ struct ggml_tensor * ggml_ssm_conv_step(
         struct ggml_tensor  * cur,
         struct ggml_tensor  * c,
         struct ggml_tensor  * residual) {
+    return ggml_ssm_conv_step_to(ctx, past, cur, c, residual, NULL);
+}
+
+struct ggml_tensor * ggml_ssm_conv_step_to(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * state_out) {
     const int64_t n       = c->ne[0];
     const int64_t d_inner = c->ne[1];
     const int64_t n_seqs  = past->ne[2];
@@ -5846,7 +5856,12 @@ struct ggml_tensor * ggml_ssm_conv_step(
     GGML_ASSERT(ggml_is_contiguous(c) && past->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float));
     GGML_ASSERT(past->ne[0] == n - 1 && past->ne[1] == d_inner && cur->ne[0] == d_inner && ggml_nrows(cur) == n_seqs);
 
-    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n*d_inner, n_seqs);
+    if (state_out) {
+        GGML_ASSERT(state_out->type == GGML_TYPE_F32 && state_out->nb[0] == sizeof(float));
+        GGML_ASSERT(state_out->ne[0] == (n - 1)*d_inner && ggml_nrows(state_out) == n_seqs);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_out ? d_inner : n*d_inner, n_seqs);
 
     if (residual) {
         GGML_ASSERT(residual->type == GGML_TYPE_F32 && residual->nb[0] == sizeof(float) && residual->ne[0] == d_inner && ggml_nrows(residual) == n_seqs);
@@ -5857,6 +5872,7 @@ struct ggml_tensor * ggml_ssm_conv_step(
     result->src[1] = cur;
     result->src[2] = c;
     result->src[3] = residual;
+    result->src[4] = state_out;
 
     return result;
 }

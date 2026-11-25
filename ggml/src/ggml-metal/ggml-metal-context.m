@@ -622,8 +622,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
 
             if (++n_graphs == profile_n) {
-                fprintf(stderr, "metal profile: %d graphs, %.1f us per graph serialized\n", n_graphs, t_total/n_graphs);
-                for (int r = 0; r < 40 && r < n_keys; ++r) {
+                int n_disp = 0;
+                for (int k = 0; k < n_keys; ++k) {
+                    n_disp += c_key[k];
+                }
+                fprintf(stderr, "metal profile: %d graphs, %.1f us per graph serialized, %.1f nodes (fusion groups) per graph\n", n_graphs, t_total/n_graphs, (double) n_disp/n_graphs);
+                const int n_top = getenv("GGML_METAL_PROFILE_TOP") ? atoi(getenv("GGML_METAL_PROFILE_TOP")) : 40;
+                for (int r = 0; r < n_top && r < n_keys; ++r) {
                     int best = r;
                     for (int k = r + 1; k < n_keys; ++k) { if (t_key[k] > t_key[best]) best = k; }
                     char tk[64]; strcpy(tk, keys[r]); strcpy(keys[r], keys[best]); strcpy(keys[best], tk);

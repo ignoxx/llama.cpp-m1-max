@@ -10258,6 +10258,7 @@ void ggml_compute_forward_ssm_conv_step(
     const ggml_tensor * cur  = dst->src[1];
     const ggml_tensor * c    = dst->src[2];
     const ggml_tensor * res  = dst->src[3];
+    const ggml_tensor * sto  = dst->src[4]; // optional: the next past goes here instead of after y
 
     const int64_t n       = c->ne[0];
     const int64_t d_inner = c->ne[1];
@@ -10266,7 +10267,7 @@ void ggml_compute_forward_ssm_conv_step(
     for (int64_t s = 0; s < n_seqs; ++s) {
         const float * x  = (const float *) ((const char *) cur->data + s*cur->nb[1]);
         float       * y  = (float *) ((char *) dst->data + s*dst->nb[1]);
-        float       * st = y + d_inner;
+        float       * st = sto ? (float *) ((char *) sto->data + s*sto->nb[1]) : y + d_inner;
 
         for (int64_t r = params->ith; r < d_inner; r += params->nth) {
             const float * p  = (const float *) ((const char *) past->data + r*past->nb[1] + s*past->nb[2]);

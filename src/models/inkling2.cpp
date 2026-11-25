@@ -294,15 +294,13 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
             w = ggml_reshape_2d(ctx0, w, n_conv, n_channels);
         }
 
-        // the residual in the same kernel (the post convolutions, whose output scale is in the weights)
-        ggml_tensor * res = ggml_ssm_conv_step(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, dynamic ? nullptr : residual);
-
+        // the residual in the same kernel (the post convolutions, whose output scale is in the weights), and the next
+        // state written straight into its cache cell
         const size_t row_size = state->nb[1];
         ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, 1, row_size,
                 inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_view_2d(ctx0, res, (n_conv - 1)*n_channels, 1, res->nb[1], n_channels*ggml_element_size(res)), cell));
-
-        ggml_tensor * out = ggml_view_2d(ctx0, res, n_channels, 1, res->nb[1], 0);
+        ggml_tensor * out = ggml_ssm_conv_step_to(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, dynamic ? nullptr : residual, cell);
+        ggml_build_forward_expand(gf, out);
         if (has_dynamic) {
             out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
             return residual ? ggml_add(ctx0, residual, out) : out;

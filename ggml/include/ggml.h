@@ -2416,6 +2416,17 @@ extern "C" {
             struct ggml_tensor  * c,
             struct ggml_tensor  * residual);
 
+    // as ggml_ssm_conv_step, but the next past is written into state_out ([(n-1)*d_inner, n_seqs], rows of contiguous
+    // floats, e.g. a view of a recurrent cache) instead of after y: result [d_inner, n_seqs] is y alone.
+    // Saves the copy of the state into the cache (one decode node per convolution)
+    GGML_API struct ggml_tensor * ggml_ssm_conv_step_to(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * state_out);
+
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,
