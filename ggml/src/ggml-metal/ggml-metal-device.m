@@ -1915,6 +1915,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV_STEP:
         case GGML_OP_GATE_MIX:
+        case GGML_OP_SSM_CONV_DYN:
             return true;
         case GGML_OP_REL_BIAS_TABLE:
             return op->src[0]->ne[0] <= 32;

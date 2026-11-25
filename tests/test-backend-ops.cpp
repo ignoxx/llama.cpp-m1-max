@@ -2429,6 +2429,27 @@ struct test_l2_norm_clip : public test_case {
     }
 };
 
+// GGML_OP_SSM_CONV_DYN
+struct test_ssm_conv_dyn : public test_case {
+    const int64_t n, d_inner, n_head, n_t;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, d_inner, n_head, n_t);
+    }
+
+    test_ssm_conv_dyn(int64_t n = 4, int64_t d_inner = 1024, int64_t n_head = 8, int64_t n_t = 7)
+        : n(n), d_inner(d_inner), n_head(n_head), n_t(n_t) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n - 1 + n_t, d_inner, 1);
+        ggml_tensor * cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
+        ggml_tensor * taps = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_head, n_t);
+        ggml_tensor * out = ggml_ssm_conv_dyn(ctx, x, cw, taps);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_REL_BIAS_TABLE
 struct test_rel_bias_table : public test_case {
     const int64_t n_rel, n_ext, n_head, n_tokens;
@@ -11563,6 +11584,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 1));
+    test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 512));
+    test_cases.emplace_back(new test_ssm_conv_dyn(3, 30, 3, 5));
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 1));
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 7));
     test_cases.emplace_back(new test_rel_bias_table(5, 300, 3, 2));

@@ -439,6 +439,7 @@ extern "C" {
         GGML_OP_SSM_CONV_STEP,
         GGML_OP_GATE_MIX,
         GGML_OP_REL_BIAS_TABLE,
+        GGML_OP_SSM_CONV_DYN,
 
         GGML_OP_COUNT,
     };
@@ -2343,6 +2344,14 @@ extern "C" {
             struct ggml_tensor  * query,
             struct ggml_tensor  * states,
             float                 eps);
+
+    // causal depthwise conv with per-token taps per head: y[c, t] = sum_k x[k + t, c]*(c_w[k, c] + taps[k, c/(d_inner/n_head), t])
+    // x [d_conv - 1 + n_t, d_inner, 1] (one sequence), c_w [d_conv, d_inner], taps [d_conv, n_head, n_t] -> [d_inner, n_t]
+    GGML_API struct ggml_tensor * ggml_ssm_conv_dyn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * c_w,
+            struct ggml_tensor  * taps);
 
     // relative-position bias table: res[b, h, t] = (b < n_bins - 1 ? sum_k bias[k, b]*r[k, h, t] : 0) - sinks[h, t]
     // bias [n_rel, n_bins - 1], r [n_rel, n_head, n_tokens] (contiguous), sinks [n_head, n_tokens] -> [n_bins, n_head, n_tokens]

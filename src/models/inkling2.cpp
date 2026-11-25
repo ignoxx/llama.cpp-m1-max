@@ -325,6 +325,14 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         dynamic = nullptr;
     }
 
+    // one sequence with the residual in the weights and the taps in conv order (taps_rev): the conv and the taps in one op
+    if (dynamic && taps_rev && is_folded && n_seqs == 1 && ggml_is_contiguous(dynamic) && !getenv("LLAMA_CONV_DYN_DISABLE")) {
+        const int64_t n_heads = dynamic->ne[0]/n_conv;
+        ggml_tensor * out = ggml_ssm_conv_dyn(ctx0, x, w, ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens));
+        out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
+        return residual ? ggml_add(ctx0, residual, out) : out;
+    }
+
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, w);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
 

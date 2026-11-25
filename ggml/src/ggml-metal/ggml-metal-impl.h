@@ -979,6 +979,18 @@ typedef struct {
 #define GGML_METAL_DEPTH_MIX_MAX_STATES 16
 
 typedef struct {
+    int32_t  n;        // taps
+    int32_t  d_inner;
+    int32_t  n_t;
+    int32_t  per_h;    // channels per head
+    uint64_t nb_x1;    // x, per channel
+    uint64_t nb_c1;    // weights, per channel
+    uint64_t nb_t1;    // taps, per head
+    uint64_t nb_t2;    //       per token
+    uint64_t nb1;      // dst, per token
+} ggml_metal_kargs_ssm_conv_dyn;
+
+typedef struct {
     int32_t  n_rel;
     int32_t  n_bins;  // output rows, the last is the zero (padding) bin
     int32_t  n_head;

@@ -1123,9 +1123,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_STEP",
     "GATE_MIX",
     "REL_BIAS_TABLE",
+    "SSM_CONV_DYN",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1245,9 +1246,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_step(x)",
     "gate_mix(x)",
     "rel_bias_table(x)",
+    "ssm_conv_dyn(x)",
 };
 
-static_assert(GGML_OP_COUNT == 105, "GGML_OP_COUNT != 105");
+static_assert(GGML_OP_COUNT == 106, "GGML_OP_COUNT != 106");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5715,6 +5717,32 @@ struct ggml_tensor * ggml_ssm_conv(
     result->op     = GGML_OP_SSM_CONV;
     result->src[0] = sx;
     result->src[1] = c;
+
+    return result;
+}
+
+// ggml_ssm_conv_dyn
+
+struct ggml_tensor * ggml_ssm_conv_dyn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * c_w,
+        struct ggml_tensor  * taps) {
+    const int64_t d_conv  = c_w->ne[0];
+    const int64_t d_inner = c_w->ne[1];
+    const int64_t n_t     = x->ne[0] - d_conv + 1;
+
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && c_w->type == GGML_TYPE_F32 && taps->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->nb[0] == sizeof(float) && x->ne[1] == d_inner && x->ne[2] == 1 && n_t > 0);
+    GGML_ASSERT(ggml_is_contiguous(c_w) && ggml_is_contiguous(taps));
+    GGML_ASSERT(taps->ne[0] == d_conv && d_inner % taps->ne[1] == 0 && taps->ne[2] == n_t);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);
+
+    result->op     = GGML_OP_SSM_CONV_DYN;
+    result->src[0] = x;
+    result->src[1] = c_w;
+    result->src[2] = taps;
 
     return result;
 }

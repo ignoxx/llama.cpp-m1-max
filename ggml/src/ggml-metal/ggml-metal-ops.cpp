@@ -379,6 +379,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_rel_bias_table(ctx, idx);
             } break;
+        case GGML_OP_SSM_CONV_DYN:
+            {
+                n_fuse = ggml_metal_op_ssm_conv_dyn(ctx, idx);
+            } break;
         case GGML_OP_SSM_SCAN:
             {
                 n_fuse = ggml_metal_op_ssm_scan(ctx, idx);
@@ -1807,6 +1811,44 @@ int ggml_metal_op_soft_max(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
     ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_ssm_conv_dyn(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * x    = op->src[0];
+    const ggml_tensor * cw   = op->src[1];
+    const ggml_tensor * taps = op->src[2];
+
+    ggml_metal_kargs_ssm_conv_dyn args = {
+        /*.n       =*/ (int32_t) cw->ne[0],
+        /*.d_inner =*/ (int32_t) cw->ne[1],
+        /*.n_t     =*/ (int32_t) op->ne[1],
+        /*.per_h   =*/ (int32_t) (cw->ne[1]/taps->ne[1]),
+        /*.nb_x1   =*/ x->nb[1],
+        /*.nb_c1   =*/ cw->nb[1],
+        /*.nb_t1   =*/ taps->nb[1],
+        /*.nb_t2   =*/ taps->nb[2],
+        /*.nb1     =*/ op->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_dyn(lib);
+
+    const int nth = 256;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),    1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cw),   2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   4);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, op->ne[1], 1, nth, 1, 1);
 
     return 1;
 }

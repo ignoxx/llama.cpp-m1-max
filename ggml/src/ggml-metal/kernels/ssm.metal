@@ -763,3 +763,30 @@ kernel void kernel_rel_bias_table_tok_f32(
     }
     ((device float *) (dst + h*args.nb1 + t*args.nb2))[b] = v - s;
 }
+
+// see ggml_ssm_conv_dyn: one thread per (channel, token), threads along the channels
+kernel void kernel_ssm_conv_dyn_f32(
+        constant ggml_metal_kargs_ssm_conv_dyn & args,
+        device const char * x,
+        device const char * cw,
+        device const char * taps,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg.x;
+    const int t = tgpig.y;
+    if (c >= args.d_inner) {
+        return;
+    }
+
+    device const float * xr = (device const float *) (x  + c*args.nb_x1) + t;
+    device const float * w  = (device const float *) (cw + c*args.nb_c1);
+    device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + t*args.nb_t2);
+
+    float sumf = 0.0f;
+    for (int k = 0; k < args.n; ++k) {
+        sumf += xr[k]*(w[k] + tp[k]);
+    }
+    ((device float *) (dst + t*args.nb1))[c] = sumf;
+}
