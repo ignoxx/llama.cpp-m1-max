@@ -2308,6 +2308,15 @@ extern "C" {
 
     GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a);
 
+    // the indexed bias with the bin of each key computed from positions instead of read from an index matrix:
+    // positions [n_kv + n_queries] (I32) holds the position of each key (negative: empty cell), then of each query
+    // (all streams flattened); bin = q - k when 0 <= q - k < n_bins - 1, else n_bins - 1
+    GGML_API bool ggml_flash_attn_ext_bias_is_relpos(const struct ggml_tensor * a);
+    GGML_API void ggml_flash_attn_ext_add_relpos_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * table,
+            struct ggml_tensor * positions);
+
     // Add table[indices[key, query], head, query] to the mask, in F32.
     // Queries from all streams are flattened in stream order. Indices must be in [0, table->ne[0]).
     GGML_API void ggml_flash_attn_ext_add_indexed_bias(

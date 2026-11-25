@@ -191,7 +191,15 @@ static inline half fa_add_indexed_bias(
         int32_t n_bins,
         int32_t n_keys,
         int32_t query_stride) {
-    const int bin = bias_indices[flat_q*(int64_t) n_keys + key];
+    // n_keys < 0: bias_indices holds the positions of the -n_keys keys, then of the queries (ggml_flash_attn_ext_add_relpos_bias)
+    int bin;
+    if (n_keys < 0) {
+        const int kpos = bias_indices[key];
+        const int d    = bias_indices[-n_keys + flat_q] - kpos;
+        bin = kpos >= 0 && d >= 0 && d < n_bins - 1 ? d : n_bins - 1;
+    } else {
+        bin = bias_indices[flat_q*(int64_t) n_keys + key];
+    }
     if ((uint) bin < (uint) n_bins) {
         return half(float(m) + bias_table[flat_q*(int64_t) query_stride + (int64_t) head*n_bins + bin]);
     }

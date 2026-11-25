@@ -1447,7 +1447,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos->buffer) {
-        attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, inp_attn->self_attn_mask.rows, ubatch, extent);
+        if (relpos) {
+            attn_ctx->get_base()->set_input_kq_pos(self_rel_pos, ubatch);
+        } else {
+            attn_ctx->get_base()->set_input_relative_pos(self_rel_pos, inp_attn->self_attn_mask.rows, ubatch, extent);
+        }
     }
 
     // swa tensors may not be allocated if there are no SWA attention layers
@@ -1461,7 +1465,11 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     if (self_rel_pos_swa->buffer) {
-        attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, inp_attn->self_attn_mask_swa.rows, ubatch, extent_swa);
+        if (relpos) {
+            attn_ctx->get_swa()->set_input_kq_pos(self_rel_pos_swa, ubatch);
+        } else {
+            attn_ctx->get_swa()->set_input_relative_pos(self_rel_pos_swa, inp_attn->self_attn_mask_swa.rows, ubatch, extent_swa);
+        }
     }
 
     const int64_t n_rs = mctx->get_recr()->get_n_rs();
@@ -1495,7 +1503,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask, attn_ctx->get_base(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos->ne[1] == params.ubatch.n_tokens;
+    res &= relpos ? self_rel_pos->ne[0] == inp_attn->self_attn_mask.raw->ne[0] + params.ubatch.n_tokens : self_rel_pos->ne[1] == params.ubatch.n_tokens;
 
     // swa tensors may not be allocated if there are no SWA attention layers
     if (inp_attn->self_k_idxs_swa && inp_attn->self_k_idxs_swa->buffer) {
@@ -1504,7 +1512,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= can_reuse_attn_mask(inp_attn->self_attn_mask_swa, attn_ctx->get_swa(), params.ubatch, params.cparams);
 
-    res &= self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
+    res &= relpos ? self_rel_pos_swa->ne[0] == inp_attn->self_attn_mask_swa.raw->ne[0] + params.ubatch.n_tokens : self_rel_pos_swa->ne[1] == params.ubatch.n_tokens;
 
     res &= inp_rs->s_copy->ne[0] == mctx->get_recr()->get_n_rs();
 
@@ -3213,7 +3221,14 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
-        if (bias_table) {
+        if (bias_table && bias_indices->ne[1] == 1 && bias_indices->ne[0] != kq_mask->ne[0]) {
+            // positions of the cells and the queries (build_inp_mem_hybrid_iswa_rel), the kernel computes the bins
+            ggml_flash_attn_ext_add_relpos_bias(cur, bias_table, bias_indices);
+            const auto dev = model.dev_layer(il);
+            if (!cparams.offload_kqv || !dev || !ggml_backend_dev_supports_op(dev, cur)) {
+                GGML_ABORT("relative-position bias by positions is not supported on this device, set LLAMA_RELPOS_DISABLE=1");
+            }
+        } else if (bias_table) {
             ggml_flash_attn_ext_add_indexed_bias(cur, bias_table, bias_indices);
             const auto dev = model.dev_layer(il);
             if (!cparams.offload_kqv || !dev || !ggml_backend_dev_supports_op(dev, cur)) {
@@ -4472,6 +4487,25 @@ llm_graph_input_mem_hybrid_iswa_rel * llm_graph_context::build_inp_mem_hybrid_is
     inp_attn->self_v_rot_swa = attn_ctx->get_swa()->get_v_rot();
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_iswa_rel>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur, extent, extent_swa);
+
+    // a batch of one stream without K/V row lists: the positions of the cells and the queries (the bins are computed
+    // in the attention kernel), else the bin of every cell for every query. One token reads the bins: there the
+    // computed bins are slower than the index list (M1 Max)
+    const auto & mask_base = inp->get_attn()->self_attn_mask;
+    const auto & mask_swa  = inp->get_attn()->self_attn_mask_swa;
+    inp->relpos = ubatch.n_tokens > 1 && mask_base.raw->ne[3] == 1 && mask_swa.raw->ne[3] == 1 && !mask_base.rows && !mask_swa.rows &&
+        !getenv("LLAMA_RELPOS_DISABLE");
+
+    if (inp->relpos) {
+        inp->self_rel_pos     = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mask_base.raw->ne[0] + ubatch.n_tokens);
+        inp->self_rel_pos_swa = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, mask_swa.raw->ne[0]  + ubatch.n_tokens);
+        ggml_set_input(inp->self_rel_pos);
+        ggml_set_name(inp->self_rel_pos, "attn_inp_rel_kq_pos");
+        ggml_set_input(inp->self_rel_pos_swa);
+        ggml_set_name(inp->self_rel_pos_swa, "attn_inp_rel_kq_pos_swa");
+
+        return (llm_graph_input_mem_hybrid_iswa_rel *) res->add_input(std::move(inp));
+    }
 
     inp->self_rel_pos = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, inp->get_attn()->self_attn_mask.raw->ne[0], ubatch.n_tokens);
     ggml_set_input(inp->self_rel_pos);

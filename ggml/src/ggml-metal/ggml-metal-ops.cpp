@@ -3836,7 +3836,8 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(!has_indexed_bias || (has_mask && bias_table && bias_indices));
     const int32_t bias_n_bins       = has_indexed_bias ? (int32_t) bias_table->ne[0] : 0;
-    const int32_t bias_n_keys       = has_indexed_bias ? (int32_t) bias_indices->ne[0] : 0;
+    // positions mode: a negative key count, see fa_add_indexed_bias
+    const int32_t bias_n_keys       = !has_indexed_bias ? 0 : ggml_flash_attn_ext_bias_is_relpos(op) ? -(int32_t) op->src[3]->ne[0] : (int32_t) bias_indices->ne[0];
     const int32_t bias_query_stride = has_indexed_bias ? (int32_t) (bias_table->ne[0]*bias_table->ne[1]) : 0;
 
     GGML_ASSERT(!has_rows || has_mask);

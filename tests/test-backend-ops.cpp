@@ -9842,6 +9842,73 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 };
 
 // GGML_OP_FLASH_ATTN_EXT with an indexed bias: mask[key, query] += table[indices[key, query], head, query]
+// FLASH_ATTN_EXT with the relative-position bias (ggml_flash_attn_ext_add_relpos_bias), one stream
+struct test_flash_attn_ext_relpos_bias : public test_case {
+    const int64_t hs, nh, gqa, kv, nb, n_bins;
+    const ggml_type type_KV;
+
+    std::string vars() override {
+        return VARS_TO_STR7(hs, nh, gqa, kv, nb, n_bins, type_KV);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_relpos_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7,
+                                    int64_t n_bins = 65, ggml_type type_KV = GGML_TYPE_F16)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_bins(n_bins), type_KV(type_KV) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, 1);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, 1);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, type_KV, hs, kv, nh, 1);
+        ggml_tensor * m = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, 1);
+        ggml_set_name(m, "m");
+        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb);
+        ggml_tensor * pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, kv + nb);
+        ggml_set_name(pos, "pos");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, m, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+        ggml_flash_attn_ext_add_sinks(out, s);
+        ggml_flash_attn_ext_add_relpos_bias(out, table, pos);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x7E1);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "pos") == 0) {
+                // keys at their cell index, some cells empty; queries at the end of the cache (causal distances)
+                std::vector<int32_t> p(kv + nb);
+                for (int64_t i = 0; i < kv; ++i) {
+                    p[i] = i % 13 == 5 ? -1 : (int32_t) i;
+                }
+                for (int64_t j = 0; j < nb; ++j) {
+                    p[kv + j] = (int32_t) (kv - nb + j);
+                }
+                ggml_backend_tensor_set(t, p.data(), 0, p.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<float> f(ggml_nelements(t));
+                for (int64_t j = 0; j < nb; ++j) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        // causal, empty cells masked
+                        f[j*kv + i] = i > kv - nb + j || i % 13 == 5 ? -INFINITY : 0.0f;
+                    }
+                }
+                std::vector<ggml_fp16_t> h(f.size());
+                ggml_fp32_to_fp16_row(f.data(), h.data(), f.size());
+                ggml_backend_tensor_set(t, h.data(), 0, h.size()*sizeof(ggml_fp16_t));
+            } else {
+                init_tensor_uniform(t, -1.0f, 1.0f);
+            }
+        }
+    }
+};
+
 struct test_flash_attn_ext_indexed_bias : public test_case {
     const int64_t hs;
     const int64_t nh;       // K/V heads
@@ -14043,6 +14110,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias( 64, 2, 3, 768,  7, 2,   17, kv_rows, false));
         test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 512, 65, 1, 1025, kv_rows));
+        if (!kv_rows) {
+            for (int64_t nb : {1, 7, 65}) {
+                for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+                    test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 768, nb, 65, t));
+                    test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, 2048, nb, 1025, t));
+                }
+            }
+        }
         for (ggml_type type : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 1, 1, 17, kv_rows, true, type));
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 7, 2, 17, kv_rows, true, type));
@@ -14845,6 +14920,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 3072, 1, 2304, {1, 1}, {1, 1}));
 
     // inkling 2 mini attention: 8 KV heads x 3, head 128, a 1024-query ubatch, plain vs indexed bias
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, t, t));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 8, 3, 65536, 1, 1, 1025, false, true, t));
+    }
     for (int64_t kv : {2048, 16384}) {
         for (int64_t nb : {1, 1024}) {
             test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nb, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
