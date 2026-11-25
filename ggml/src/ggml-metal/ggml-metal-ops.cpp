@@ -4257,9 +4257,18 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // half8x8 kernel
         // queries per threadgroup: 16 for an f16 cache with 128-wide heads and no indexed bias (twice the reuse of each
         // K/V tile; the per-element bias work does not get cheaper, M1 Max), else the default
-        const int nqptg = op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne00 == 128 && ne20 == 128 &&
+        const bool kv_f16 = use_kv_f16 || (op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16);
+
+        // steel kernel (kernel_flash_attn_ext_steel): one simdgroup per 8 query rows, Q/O in registers, 32 queries per
+        // threadgroup; f16 KV with 128-wide heads, no ALiBi/softcap/kv padding, indexed bias only in positions mode
+        const bool use_steel = kv_f16 && ne00 == 128 && ne20 == 128 && !has_bias && !has_scap &&
+            (!has_indexed_bias || bias_n_keys < 0) && ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0 && !getenv("GGML_FA_STEEL_DISABLE");
+
+        const int nqptg = use_steel ? 32 : op->src[1]->type == GGML_TYPE_F16 && op->src[2]->type == GGML_TYPE_F16 && ne00 == 128 && ne20 == 128 &&
             !ggml_flash_attn_ext_has_indexed_bias(op) && !getenv("GGML_FA_Q16_DISABLE") ? 16 : OP_FLASH_ATTN_EXT_NQPSG;
         const int ncpsg = OP_FLASH_ATTN_EXT_NCPSG; // cache values per simdgroup
+
+        const int nqptg_blk = nqptg;
 
         GGML_ASSERT(nqptg <= 32);
         GGML_ASSERT(nqptg  % 8  == 0);
@@ -4323,14 +4332,14 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 /*.nb33 =*/ nb33,
             };
 
-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg, ncpsg);
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_blk(lib, op, nqptg_blk, ncpsg);
 
             ggml_metal_encoder_set_pipeline(enc, pipeline0);
             ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
             ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
             ggml_metal_encoder_set_buffer  (enc, bid_blk,  2);
 
-            const int32_t nblk1 = ((ne01 + nqptg - 1)/nqptg);
+            const int32_t nblk1 = ((ne01 + nqptg_blk - 1)/nqptg_blk);
             const int32_t nblk0 = ((ne30 + ncpsg - 1)/ncpsg);
 
             ggml_metal_encoder_dispatch_threadgroups(enc, nblk0, nblk1, ne32*ne33, 32, 1, 1);
@@ -4357,7 +4366,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // simdgroups per threadgroup (a.k.a. warps)
         int32_t nsg = ne00 >= 512 ? 8 : 4;
 
-        const size_t smem = fa_smem(nsg);
+        // steel: K^T tile [128][KB + 8] + V tile [KB][128 + 8] (halfs), also holds the Q staging - keep KB in sync with FA_STEEL_KB
+        const int steel_kb = 16;
+        const size_t smem = use_steel ? std::max<size_t>(GGML_PAD((ne00*(steel_kb + 8) + steel_kb*(ne20 + 8))*sizeof(ggml_fp16_t), 16), nqptg*ne00*sizeof(ggml_fp16_t)) : fa_smem(nsg);
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;
