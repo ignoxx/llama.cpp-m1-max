@@ -240,6 +240,17 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         ggml_metal_library_t lib,
         const struct ggml_tensor * op);
 
+// kernel_flash_attn_ext_gqa: grouped-query decode attention on the simdgroup matrix units (kernels/fa_gqa.metal)
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_gqa(
+        ggml_metal_library_t lib,
+        const struct ggml_tensor * op,
+        bool    has_mask,
+        bool    has_sinks,
+        bool    has_indexed_bias,
+        int32_t gqa,
+        int32_t nwg,
+        bool    use_kv_f16);
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
         ggml_metal_library_t lib,
         const struct ggml_tensor * op,
@@ -257,7 +268,8 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_att
         int32_t nwg,
         bool    use_kv_f16,
         int32_t ns10,
-        int32_t ns20);
+        int32_t ns20,
+        int32_t gqa);
 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(
         ggml_metal_library_t lib,

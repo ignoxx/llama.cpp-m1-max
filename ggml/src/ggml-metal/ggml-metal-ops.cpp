@@ -303,6 +303,29 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    // GGML_METAL_SKIP=mm|other: measurement only (wrong results): skip the mat-muls, or everything else, keeping the
+    // barriers, to split a graph's GPU time between weight streaming and the small ops
+    {
+        // (the expert routing ops stay in both, so the expert ids are valid)
+        static const char * skip_env = getenv("GGML_METAL_SKIP");
+        static const int skip = skip_env && *skip_env ? (strcmp(skip_env, "mm") == 0 ? 1 : 2) : 0;
+        const bool is_mm = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID ||
+            node->op == GGML_OP_ARGSORT || node->op == GGML_OP_TOP_K || strncmp(node->name, "ffn_moe", 7) == 0;
+        if ((skip == 1 && is_mm) || (skip == 2 && !is_mm)) {
+            return 1;
+        }
+        // GGML_METAL_SKIP_W=a,b: skip the mat-muls whose weight name contains any of the substrings
+        static const char * skip_w = getenv("GGML_METAL_SKIP_W");
+        if (skip_w && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID)) {
+            char buf[256]; snprintf(buf, sizeof(buf), "%s", skip_w);
+            for (char * tok = strtok(buf, ","); tok; tok = strtok(nullptr, ",")) {
+                if (strstr(node->src[0]->name, tok)) {
+                    return 1;
+                }
+            }
+        }
+    }
+
     switch (node->op) {
         case GGML_OP_CONCAT:
             {
@@ -4703,8 +4726,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         int nqptg = cfg.Q; // queries per threadgroup
 
+        // packed GQA heads (see FC_flash_attn_ext_vec_gqa): the query heads of one KV head share each K/V read, the
+        // rows (token, head) fill threadgroups of 4. Experimental, slower on M1 (registers at Q = 4): GGML_METAL_FA_GQA=1
+        static const bool gqa_enabled = getenv("GGML_METAL_FA_GQA") && atoi(getenv("GGML_METAL_FA_GQA")) != 0;
+        int32_t gqa = 1;
+        // (128-wide heads only: their Q = 4 kernels are instantiated with NE 1, 2 and 4)
+        if (gqa_enabled && !use_sparse && !has_bias && ne00 == 128 && ne20 == 128 && ne12 > 0 && ne02 % ne12 == 0 &&
+                ne02/ne12 > 1 && ne03 == ne13) {
+            gqa    = ne02/ne12;
+            nqptg  = 4;
+            cfg.Q  = 4;
+            cfg.NE = getenv("GGML_METAL_FA_GQA_NE") ? atoi(getenv("GGML_METAL_FA_GQA_NE")) : std::min<int>(cfg.NE, 4);
+        }
+
         const int ncpsg = OP_FLASH_ATTN_EXT_VEC_NCPSG; // cache values per simdgroup !! sync with kernel template arguments !!
-        const int nhptg = 1;                           // heads per threadgroup
+        const int nhptg = gqa;                         // heads per threadgroup
+        const int64_t n_rows = ne01*gqa;               // query rows: (token, head in the group)
 
         GGML_ASSERT(nqptg <= 32);
         GGML_ASSERT(nqptg == 1 || nqptg == 2 || nqptg == 4);  // only instantiated Q values
@@ -4712,7 +4749,22 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
         bool need_sync = false;
 
-        const bool has_kvpad = !use_sparse && !has_rows && ne11_attn % ncpsg != 0;
+        // grouped-query decode attention on the simdgroup matrix units (kernels/fa_gqa.metal): the query heads of a KV
+        // head share every K/V read. It pays off for several query tokens (speculative verify) over a long cache; one token
+        // keeps the vec kernels, whose single rows fill the matrix units poorly. M1 Max, 24 q / 8 KV heads, relpos bias,
+        // 8 tokens: q8_0 1.9x at 8K, 2.5x at 32K; f16 1.1x at 8K, 1.6x at 32K, 1.7x at 128K. Shorter caches are slower.
+        // GGML_METAL_FA_MMA=0 disables it, GGML_METAL_FA_MMA_MIN_KV overrides the cache length threshold
+        const ggml_type kv_type = use_kv_f16 ? GGML_TYPE_F16 : op->src[1]->type;
+        static const bool    mma_enabled = !getenv("GGML_METAL_FA_MMA") || atoi(getenv("GGML_METAL_FA_MMA")) != 0;
+        static const int64_t mma_min_kv  = getenv("GGML_METAL_FA_MMA_MIN_KV") ? atoll(getenv("GGML_METAL_FA_MMA_MIN_KV")) : -1;
+        const int64_t mma_kv_threshold = mma_min_kv >= 0 ? mma_min_kv :
+            kv_type == GGML_TYPE_Q8_0 ? 4096 : (ne01 >= 8 ? 8192 : 16384);
+        const bool use_mma = mma_enabled && !use_sparse && !has_rows && !has_bias && !has_scap &&
+            ne00 == 128 && ne20 == 128 && (kv_type == GGML_TYPE_F16 || kv_type == GGML_TYPE_Q8_0) &&
+            (use_kv_f16 || op->src[2]->type == op->src[1]->type) && ne12 > 0 && ne02 % ne12 == 0 && ne02/ne12 >= 2 &&
+            ne03 % ne13 == 0 && ne11_attn >= mma_kv_threshold && (ne01 >= 2 || mma_min_kv >= 0) && ne01 <= 32;
+
+        const bool has_kvpad = !use_mma && !use_sparse && !has_rows && ne11_attn % ncpsg != 0;
 
         if (use_sparse) {
             assert(ggml_metal_op_flash_attn_ext_extra_idx(op) != 0);
@@ -4833,6 +4885,12 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             // more KV splits for long f16 caches (M1 Max, 128K keys: 2.03 -> 1.98 ms per layer); q8_0 measured slower
             const bool kv_f16 = use_kv_f16 || op->src[1]->type == GGML_TYPE_F16;
             nwg = kv_f16 && ne11_attn >= 65536 ? GGML_METAL_FA_VEC_NWG_MAX : 32;
+            if (gqa > 1) {
+                nwg = GGML_METAL_FA_VEC_NWG_MAX;
+            }
+            if (getenv("GGML_METAL_FA_NWG")) {
+                nwg = atoi(getenv("GGML_METAL_FA_NWG"));
+            }
             nsg = 1;
             while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
                 nsg *= 2;
@@ -4887,7 +4945,49 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.bias_query_stride =*/ bias_query_stride,
         };
 
-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, has_indexed_bias, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20);
+        if (use_mma) {
+            // one simdgroup per (8 query rows, KV head, KV split); the splits are merged by the vec reduce kernel
+            // splits: about 8 blocks of 32 keys each at least, 32 to 128 (a multiple of 32 for the reduce kernel)
+            static const int32_t nwg_env = getenv("GGML_METAL_FA_MMA_NWG") ? atoi(getenv("GGML_METAL_FA_MMA_NWG")) : 0;
+            const int32_t nwg_mma = nwg_env > 0 ? nwg_env :
+                (int32_t) std::min<int64_t>(GGML_METAL_FA_VEC_NWG_MAX, std::max<int64_t>(32, (ne11_attn/(32*8))/32*32));
+            GGML_ASSERT(nwg_mma % 32 == 0 && nwg_mma <= GGML_METAL_FA_VEC_NWG_MAX);
+
+            const int32_t g = ne02/ne12;
+            args.ne11 = (int32_t) ne11_attn;
+
+            auto pipeline_mma = ggml_metal_library_get_pipeline_flash_attn_ext_gqa(lib, op, has_mask, has_sinks, has_indexed_bias, g, nwg_mma, use_kv_f16);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_mma);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+            ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+            ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp,  7);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 8);
+            ggml_metal_encoder_set_buffer  (enc, bid_src6, 9);
+            ggml_metal_encoder_set_buffer  (enc, bid_src7, 10);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01*g + 7)/8, ne12, ne03*nwg_mma, 32, 1, 1);
+
+            ggml_metal_op_concurrency_reset(ctx);
+
+            const int32_t nrows = ne1*ne2*ne3;
+            ggml_metal_kargs_flash_attn_ext_vec_reduce args0 = { nrows, };
+            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_reduce(lib, op, ne20, nwg_mma);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst, 2);
+            ggml_metal_encoder_dispatch_threadgroups(enc, nrows, 1, 1, 32*std::min(nwg_mma, 32), 1, 1);
+
+            return 1;
+        }
+
+        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, has_indexed_bias, nqptg, cfg.NE, nsg, nwg, use_kv_f16, ns10, ns20, gqa);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
 
@@ -4913,7 +5013,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (n_rows + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
         } else {
             // sanity checks
             assert(ggml_metal_op_flash_attn_ext_extra_tmp(op) != 0);
@@ -4926,7 +5026,7 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer(enc, bid_tmp, 7);
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (n_rows + nqptg - 1)/nqptg, (ne02 + nhptg - 1)/nhptg, ne03*nwg, 32, nsg, 1);
 
             // sync the 2 kernels
             ggml_metal_op_concurrency_reset(ctx);

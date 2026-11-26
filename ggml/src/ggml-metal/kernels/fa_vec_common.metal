@@ -15,6 +15,10 @@ constant int32_t FC_flash_attn_ext_vec_nwg  [[function_constant(FC_FLASH_ATTN_EX
 constant bool    FC_flash_attn_ext_vec_has_sparse       [[function_constant(FC_FLASH_ATTN_EXT_VEC + 5)]];
 constant bool    FC_flash_attn_ext_vec_has_rows         [[function_constant(FC_FLASH_ATTN_EXT_VEC + 6)]];
 constant bool    FC_flash_attn_ext_vec_has_indexed_bias [[function_constant(FC_FLASH_ATTN_EXT_VEC + 7)]];
+// G > 1 packs the query heads that share a KV head into one threadgroup: grid y runs over the KV heads and the query
+// rows r = iq1*Q + qq over (token r/G, query head iq2*G + r%G), so each K/V block is read and dequantized once per G
+// heads instead of once per head (GQA decode over a long cache). The host keeps G = 1 with ALiBi and the sparse path
+constant int32_t FC_flash_attn_ext_vec_gqa [[function_constant(FC_FLASH_ATTN_EXT_VEC + 24)]];
 template<
     typename q_t,   // query types in shared memory
     typename k_t,   // key types in shared memory
@@ -71,6 +75,20 @@ kernel void kernel_flash_attn_ext_vec(
     const ushort iq2 = tgpig[1];
     const ushort iq1 = tgpig[0];
 
+#define G (FC_flash_attn_ext_vec_gqa)
+    // the rows of this threadgroup: token, query head and validity (padded rows clamp to the first row)
+    const int NR = args.ne01*G;
+    int  row_t[Q];
+    int  row_h[Q];
+    bool row_ok[Q];
+    for (short qq = 0; qq < Q; ++qq) {
+        const int r = iq1*Q + qq;
+        row_ok[qq] = r < NR;
+        const int rc = row_ok[qq] ? r : iq1*Q;
+        row_t[qq] = G > 1 ? rc/G : rc;
+        row_h[qq] = G > 1 ? iq2*G + rc%G : iq2;
+    }
+
     constexpr short DK4 = DK/4;
     constexpr short DV4 = DV/4;
 
@@ -108,9 +126,9 @@ kernel void kernel_flash_attn_ext_vec(
     so4 += tiisg;
 
     {
-        q += iq1*Q*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+        q += iq3*args.nb03;
 
-        const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+        const short ikv2 = G > 1 ? iq2 : iq2/(args.ne02/args.ne_12_2);
         const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
         k += ikv2*args.nb12 + ikv3*args.nb13;
@@ -120,9 +138,8 @@ kernel void kernel_flash_attn_ext_vec(
     // load Q query rows to shared memory
     {
         for (short qq = 0; qq < Q; ++qq) {
-            const int iq1_q = iq1*Q + qq;
-            device const float4 * q4 = (device const float4 *) ((device const char *) q + qq*args.nb01);
-            if (iq1_q < args.ne01) {
+            device const float4 * q4 = (device const float4 *) ((device const char *) q + row_t[qq]*args.nb01 + row_h[qq]*args.nb02);
+            if (row_ok[qq]) {
                 for (short i = tiisg; i < PK4; i += NW) {
                     if (i < DK4) {
                         sq4[qq*PK4 + i] = (q4_t) q4[i];
@@ -167,7 +184,7 @@ kernel void kernel_flash_attn_ext_vec(
         const short ty = tiisg/NL;
 
         // pointer to the mask
-        device const half * pm_base = (device const half *) (mask + iq1*Q*args.nb31 + (iq2%args.ne32)*args.nb32 + (iq3%args.ne33)*args.nb33);
+        device const char * pm_base = mask + (iq3%args.ne33)*args.nb33;
 
         // sparse indices: the list of finite mask entries per query row
         // the sparse path requires Q == 1 (enforced by the host)
@@ -188,10 +205,9 @@ kernel void kernel_flash_attn_ext_vec(
         int qpos[Q];
         device const float * brow[Q];
         FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-            const int q_row = min((int) (iq1*Q + qq), args.ne01 - 1);
-            const int64_t flat_q = (int64_t) iq3*args.ne01 + q_row;
+            const int64_t flat_q = (int64_t) iq3*args.ne01 + row_t[qq];
             qpos[qq] = relpos ? bias_indices[-args.bias_n_keys + flat_q] : 0;
-            brow[qq] = bias_table + flat_q*(int64_t) args.bias_query_stride + (int64_t) iq2*args.bias_n_bins;
+            brow[qq] = bias_table + flat_q*(int64_t) args.bias_query_stride + (int64_t) row_h[qq]*args.bias_n_bins;
         }
 
         float slope = 1.0f;
@@ -218,7 +234,7 @@ kernel void kernel_flash_attn_ext_vec(
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 // padded query rows clamp to row 0 of the mask to avoid OOB; their scores
                 // are forced to -inf below, so the values never affect the result.
-                pm[qq] = pm_base + ((iq1*Q + qq) < args.ne01 ? qq*(args.nb31/sizeof(half)) : -iq1*Q*(args.nb31/sizeof(half)));
+                pm[qq] = (device const half *) (pm_base + row_t[qq]*args.nb31 + (row_h[qq]%args.ne32)*args.nb32);
             }
 
             // the last partial chunk uses the pad buffer as source
@@ -227,7 +243,7 @@ kernel void kernel_flash_attn_ext_vec(
                 v    = k + args.nb11*C*args.ne_12_2*args.ne_12_3;
                 mask = v + args.nb21*C*args.ne_12_2*args.ne_12_3;
 
-                const short ikv2 = iq2/(args.ne02/args.ne_12_2);
+                const short ikv2 = G > 1 ? iq2 : iq2/(args.ne02/args.ne_12_2);
                 const short ikv3 = iq3/(args.ne03/args.ne_12_3);
 
                 k += (ikv2 + ikv3*args.ne_12_2)*args.nb11*C;
@@ -242,8 +258,8 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         pm[qq] = (device const half *) (mask) +
-                            (iq1*Q + qq)*C +
-                            (iq2%args.ne32)*(C*args.ne31) +
+                            row_t[qq]*C +
+                            (row_h[qq]%args.ne32)*(C*args.ne31) +
                             (iq3%args.ne33)*(C*args.ne31*args.ne32);
                     }
                 }
@@ -266,7 +282,7 @@ kernel void kernel_flash_attn_ext_vec(
                 if (FC_flash_attn_ext_vec_has_sparse) {
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                         const int i11 = spidx[tiisg];
-                        if ((iq1*Q + qq) < args.ne01 && i11 >= 0) {
+                        if (row_ok[qq] && i11 >= 0) {
                             sm[qq*C + tiisg] = pm[qq][i11];
                         } else {
                             sm[qq*C + tiisg] = -MAXHALF;
@@ -275,8 +291,7 @@ kernel void kernel_flash_attn_ext_vec(
                 } else {
                     const int k_idx = ic0*C + tiisg;
                     FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                        const int q_row = iq1*Q + qq;
-                        if (q_row < args.ne01 && (!FC_flash_attn_ext_vec_has_rows || k_idx < args.ne11)) {
+                        if (row_ok[qq] && (!FC_flash_attn_ext_vec_has_rows || k_idx < args.ne11)) {
                             half m = pm[qq][ic + tiisg];
                             if (FC_flash_attn_ext_vec_has_indexed_bias) {
                                 if (FC_flash_attn_ext_vec_has_rows && spidx[tiisg] < 0) {
@@ -289,8 +304,8 @@ kernel void kernel_flash_attn_ext_vec(
                                         m = half(float(m) + brow[qq][kpos >= 0 && d >= 0 && d < last ? d : last]);
                                     }
                                 } else if (k_idx < args.ne11) {
-                                    const int64_t flat_q = (int64_t) iq3*args.ne01 + q_row;
-                                    m = fa_add_indexed_bias(m, bias_table, bias_indices, flat_q, iq2, k_idx, args.bias_n_bins, args.bias_n_keys, args.bias_query_stride);
+                                    const int64_t flat_q = (int64_t) iq3*args.ne01 + row_t[qq];
+                                    m = fa_add_indexed_bias(m, bias_table, bias_indices, flat_q, row_h[qq], k_idx, args.bias_n_bins, args.bias_n_keys, args.bias_query_stride);
                                 }
                             }
                             sm[qq*C + tiisg] = m;
@@ -301,7 +316,7 @@ kernel void kernel_flash_attn_ext_vec(
                 }
             } else {
                 FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-                    if ((iq1*Q + qq) >= args.ne01) {
+                    if (!row_ok[qq]) {
                         sm[qq*C + tiisg] = -MAXHALF;
                     }
                 }
@@ -597,7 +612,7 @@ kernel void kernel_flash_attn_ext_vec(
         if (FC_flash_attn_ext_vec_has_sinks && sgitg == 0 && iwg == 0) {
             FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
                 const float m = M[qq];
-                const float s = tiisg == 0 ? ((device const float *) sinks)[iq2] : -FLT_MAX/2;
+                const float s = tiisg == 0 ? ((device const float *) sinks)[row_h[qq]] : -FLT_MAX/2;
 
                 M[qq] = simd_max(max(M[qq], s));
 
@@ -667,12 +682,11 @@ kernel void kernel_flash_attn_ext_vec(
         device float  * dst1 = (device float  *) dst + nrows*DV*NWG; // the S and M are stored after the results
 
         FOR_UNROLL (short qq = 0; qq < Q; ++qq) {
-            const int iq1_q = iq1*Q + qq;
-            if (iq1_q >= args.ne01) {
+            if (!row_ok[qq]) {
                 continue;
             }
 
-            const int64_t rid = iq3*args.ne2*args.ne1 + iq2 + iq1_q*args.ne1;
+            const int64_t rid = iq3*args.ne2*args.ne1 + row_h[qq] + row_t[qq]*args.ne1;
 
             const float Sval = NWG == 1 ? (ss[2*qq + 0] == 0.0f ? 0.0f : 1.0f/ss[2*qq + 0]) : 1.0f;
 
@@ -695,4 +709,5 @@ kernel void kernel_flash_attn_ext_vec(
 #undef NSG
 #undef NS10
 #undef NS20
+#undef G
 }

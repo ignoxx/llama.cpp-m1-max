@@ -15019,6 +15019,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         // the same without the bias (plain mask)
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0, 0, GGML_PREC_F32, t, t));
     }
+    // inkling 2 mini speculative verify at long context: 4 and 8 tokens over 32K / 128K keys (f16 / q8_0, relpos bias)
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (int64_t kv : {2048, 8192, 32768, 131072}) {
+            for (int64_t nb : {2, 4, 8}) {
+                test_cases.emplace_back(new test_flash_attn_ext_relpos_bias(128, 8, 3, kv, nb, 1025, t, false));
+            }
+        }
+    }
     // GQA sharing probe: 24 q heads over 8 KV heads vs 24 KV heads, one query, 64K cache
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 24, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {1, 1}, 65536, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_F16, GGML_TYPE_F16));
