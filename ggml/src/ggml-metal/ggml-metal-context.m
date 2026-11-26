@@ -579,8 +579,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
         // GGML_METAL_PROFILE=N: run every node (fusion group) in its own command buffer, wait for it and accumulate its GPU
         // time per op and tensor-name prefix; print the totals per graph after N graphs. Serializes the graph: profiling only
+        // GGML_METAL_PROFILE_SKIP=M: run the first M graphs normally (e.g. a long prompt before the decode steps)
         const int profile_n = getenv("GGML_METAL_PROFILE") ? atoi(getenv("GGML_METAL_PROFILE")) : 0;
-        if (profile_n > 0 && n_cb == 1 && !use_capture) {
+        static int profile_skipped = 0;
+        const int profile_skip = getenv("GGML_METAL_PROFILE_SKIP") ? atoi(getenv("GGML_METAL_PROFILE_SKIP")) : 0;
+        const bool profile_now = profile_n > 0 && (profile_skipped >= profile_skip || (++profile_skipped, false));
+        if (profile_now && n_cb == 1 && !use_capture) {
             enum { N_KEYS = 512 };
             static char   keys[N_KEYS][64];
             static double t_key[N_KEYS];
