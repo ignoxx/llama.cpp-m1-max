@@ -2541,6 +2541,9 @@ struct llama_model_inkling2 : public llama_model_base {
     // so the taps line up with the conv weights (tap of lag l multiplies input n_conv - 1 - l). Keyed by the original
     std::unordered_map<const ggml_tensor *, ggml_tensor *> conv_proj_rev;
 
+    // full-attention layers: {attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm} stacked as [n_embd, 3], keyed by physical layer
+    std::unordered_map<int, ggml_tensor *> attn_qkv_inp_norm;
+
     void post_load_data() override;
 
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
@@ -2569,8 +2572,10 @@ struct llama_model_inkling2 : public llama_model_base {
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-        ggml_tensor * control_qkv(ggml_tensor * const inputs[3], ggml_tensor * messages, const loop_layer & loop);
+        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query,
+                ggml_tensor * norm_w = nullptr, float norm_eps = 0.0f);
+        ggml_tensor * control_qkv(ggml_tensor * cur, ggml_tensor * messages, const loop_layer & loop,
+                ggml_tensor * norm_w = nullptr, float norm_eps = 0.0f);
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
@@ -2582,7 +2587,8 @@ struct llama_model_inkling2 : public llama_model_base {
                 int64_t offset,
                 bool taps_rev = false,
                 ggml_tensor * residual = nullptr);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl,
+                ggml_tensor * norm_w = nullptr, float norm_eps = 0.0f);
         // out[j] = w[j]*x[w_in[j]] ([N_j, n_tokens]); with LLAMA_ANE_TOKENS=n the first n tokens run on the Apple Neural
         // Engine while the GPU does the rest, otherwise (or for small batches) plain build_lora_mm
         void ane_proj(ggml_tensor * const * x, int n_x, ggml_tensor * const * w, const int * w_in, int n_w, ggml_tensor ** out);

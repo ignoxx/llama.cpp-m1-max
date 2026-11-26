@@ -1127,9 +1127,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_SPLIT",
     "ANE_MM",
     "ANE_WAIT",
+    "RMS_NORM_PAIR",
 };
 
-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1253,9 +1254,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_split(x)",
     "ane_mm(x)",
     "ane_wait(x)",
+    "rms_norm_pair(x)",
 };
 
-static_assert(GGML_OP_COUNT == 109, "GGML_OP_COUNT != 109");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5813,19 +5815,61 @@ struct ggml_tensor * ggml_gate_mix(
         struct ggml_tensor  * msg,
         struct ggml_tensor  * g,
         struct ggml_tensor  * f) {
-    struct ggml_tensor * srcs[4] = { cur, msg, g, f };
-    for (int i = 0; i < 4; ++i) {
-        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && srcs[i]->nb[0] == sizeof(float) && ggml_are_same_shape(srcs[i], cur));
-    }
-    GGML_ASSERT(cur->ne[3] == 1);
+    return ggml_gate_mix_norm(ctx, cur, msg, g, f, NULL, 0.0f);
+}
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1], cur->ne[2]);
+struct ggml_tensor * ggml_gate_mix_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        struct ggml_tensor  * g,
+        struct ggml_tensor  * f,
+        struct ggml_tensor  * norm_w,
+        float                 norm_eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && cur->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] == msg->ne[0] && cur->ne[1] == msg->ne[1] && (cur->ne[2] == msg->ne[2] || cur->ne[2] == 1) && cur->ne[3] == 1);
+    struct ggml_tensor * srcs[3] = { msg, g, f };
+    for (int i = 0; i < 3; ++i) {
+        GGML_ASSERT(srcs[i]->type == GGML_TYPE_F32 && srcs[i]->nb[0] == sizeof(float) && ggml_are_same_shape(srcs[i], msg));
+    }
+    GGML_ASSERT(msg->ne[3] == 1);
+    if (norm_w) {
+        GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && norm_w->nb[0] == sizeof(float));
+        GGML_ASSERT(norm_w->ne[0] == msg->ne[0] && (norm_w->ne[1] == 1 || norm_w->ne[1] == msg->ne[2]) && norm_w->ne[2] == 1 && norm_w->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, msg->ne[0], msg->ne[1], msg->ne[2]);
+
+    ggml_set_op_params_f32(result, 0, norm_eps);
 
     result->op     = GGML_OP_GATE_MIX;
     result->src[0] = cur;
     result->src[1] = msg;
     result->src[2] = g;
     result->src[3] = f;
+    result->src[4] = norm_w;
+
+    return result;
+}
+
+// ggml_rms_norm_pair
+
+struct ggml_tensor * ggml_rms_norm_pair(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] == msg->ne[0] && cur->ne[1] == msg->ne[1] && (cur->ne[2] == msg->ne[2] || cur->ne[2] == 1) && cur->ne[3] == 1 && msg->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*msg->ne[0], msg->ne[1], msg->ne[2]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_RMS_NORM_PAIR;
+    result->src[0] = cur;
+    result->src[1] = msg;
 
     return result;
 }
@@ -5942,6 +5986,17 @@ struct ggml_tensor * ggml_depth_mix(
         struct ggml_tensor  * query,
         struct ggml_tensor  * states,
         float                 eps) {
+    return ggml_depth_mix_norm(ctx, cur, query, states, eps, NULL, 0.0f);
+}
+
+struct ggml_tensor * ggml_depth_mix_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * query,
+        struct ggml_tensor  * states,
+        float                 eps,
+        struct ggml_tensor  * norm_w,
+        float                 norm_eps) {
     GGML_ASSERT(cur->type == GGML_TYPE_F32 && query->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_matrix(cur) && ggml_is_matrix(query) && cur->nb[0] == sizeof(float) && ggml_is_contiguous(query));
     GGML_ASSERT(query->ne[0] == cur->ne[0]);
@@ -5950,15 +6005,21 @@ struct ggml_tensor * ggml_depth_mix(
         GGML_ASSERT(states->ne[0] == cur->ne[0] && states->ne[2] == cur->ne[1]);
         GGML_ASSERT(states->ne[1] < 64);
     }
+    if (norm_w) {
+        GGML_ASSERT(norm_w->type == GGML_TYPE_F32 && norm_w->nb[0] == sizeof(float));
+        GGML_ASSERT(norm_w->ne[0] == cur->ne[0] && (norm_w->ne[1] == 1 || norm_w->ne[1] == query->ne[1]) && norm_w->ne[2] == 1 && norm_w->ne[3] == 1);
+    }
 
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1], query->ne[1]);
 
     ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_f32(result, 1, norm_eps);
 
     result->op     = GGML_OP_DEPTH_MIX;
     result->src[0] = cur;
     result->src[1] = query;
     result->src[2] = states;
+    result->src[3] = norm_w;
 
     return result;
 }

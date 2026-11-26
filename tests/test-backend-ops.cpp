@@ -2498,20 +2498,46 @@ struct test_rel_bias_table : public test_case {
 // GGML_OP_GATE_MIX, g and f as halves of one [2*n, ...] tensor as in the graph
 struct test_gate_mix : public test_case {
     const std::array<int64_t, 3> ne;
+    const bool bcast_cur;
+    const bool with_norm;
+    const int64_t nw1;
 
     std::string vars() override {
-        return VARS_TO_STR1(ne);
+        return VARS_TO_STR4(ne, bcast_cur, with_norm, nw1);
     }
 
-    test_gate_mix(std::array<int64_t, 3> ne = {2304, 1, 3}) : ne(ne) {}
+    test_gate_mix(std::array<int64_t, 3> ne = {2304, 1, 3}, bool bcast_cur = false, bool with_norm = false, int64_t nw1 = 1)
+        : ne(ne), bcast_cur(bcast_cur), with_norm(with_norm), nw1(nw1) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], bcast_cur ? 1 : ne[2]);
         ggml_tensor * msg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
         ggml_tensor * gf  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*ne[0], ne[1], ne[2]);
         ggml_tensor * g = ggml_view_3d(ctx, gf, ne[0], ne[1], ne[2], gf->nb[1], gf->nb[2], 0);
         ggml_tensor * f = ggml_view_3d(ctx, gf, ne[0], ne[1], ne[2], gf->nb[1], gf->nb[2], ne[0]*ggml_element_size(gf));
-        ggml_tensor * out = ggml_gate_mix(ctx, cur, msg, g, f);
+        ggml_tensor * w = with_norm ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, ne[0], nw1) : nullptr;
+        ggml_tensor * out = ggml_gate_mix_norm(ctx, cur, msg, g, f, w, 1e-6f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GGML_OP_RMS_NORM_PAIR
+struct test_rms_norm_pair : public test_case {
+    const std::array<int64_t, 3> ne;
+    const bool bcast_cur;
+
+    std::string vars() override {
+        return VARS_TO_STR2(ne, bcast_cur);
+    }
+
+    test_rms_norm_pair(std::array<int64_t, 3> ne = {2304, 1, 3}, bool bcast_cur = false)
+        : ne(ne), bcast_cur(bcast_cur) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * cur = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], bcast_cur ? 1 : ne[2]);
+        ggml_tensor * msg = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, ne[0], ne[1], ne[2]);
+        ggml_tensor * out = ggml_rms_norm_pair(ctx, cur, msg, 1e-6f);
         ggml_set_name(out, "out");
         return out;
     }
@@ -2561,13 +2587,15 @@ struct test_depth_mix : public test_case {
     const int64_t n_tokens;
     const int64_t n_query;
     const int64_t n_state;
+    const bool    with_norm;
+    const int64_t nw1;
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, n_query, n_state);
+        return VARS_TO_STR6(n_embd, n_tokens, n_query, n_state, with_norm, nw1);
     }
 
-    test_depth_mix(int64_t n_embd = 2304, int64_t n_tokens = 1, int64_t n_query = 1, int64_t n_state = 3)
-        : n_embd(n_embd), n_tokens(n_tokens), n_query(n_query), n_state(n_state) {}
+    test_depth_mix(int64_t n_embd = 2304, int64_t n_tokens = 1, int64_t n_query = 1, int64_t n_state = 3, bool with_norm = false, int64_t nw1 = 1)
+        : n_embd(n_embd), n_tokens(n_tokens), n_query(n_query), n_state(n_state), with_norm(with_norm), nw1(nw1) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -2580,8 +2608,9 @@ struct test_depth_mix : public test_case {
             states = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, n_state, n_tokens);
             ggml_set_name(states, "states");
         }
+        ggml_tensor * norm_w = with_norm ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, nw1) : nullptr;
 
-        ggml_tensor * out = ggml_depth_mix(ctx, cur, query, states, 1e-6f);
+        ggml_tensor * out = ggml_depth_mix_norm(ctx, cur, query, states, 1e-6f, norm_w, 1e-6f);
         ggml_set_name(out, "out");
 
         return out;
@@ -11635,7 +11664,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_rel_bias_table(16, 1024, 24, 20));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 1}));
     test_cases.emplace_back(new test_gate_mix({2304, 1, 3}));
-    test_cases.emplace_back(new test_gate_mix({100, 7, 3}));
+    test_cases.emplace_back(new test_gate_mix({2304, 1, 3}, true,  true, 1));
+    test_cases.emplace_back(new test_gate_mix({2304, 4, 3}, false, true, 3));
+    test_cases.emplace_back(new test_gate_mix({100,  7, 3}, true,  true, 3));
+    test_cases.emplace_back(new test_rms_norm_pair({2304, 1, 1}, false));
+    test_cases.emplace_back(new test_rms_norm_pair({2304, 1, 3}, true));
+    test_cases.emplace_back(new test_rms_norm_pair({2304, 4, 3}, false));
+    test_cases.emplace_back(new test_rms_norm_pair({100,  7, 3}, true));
 
     for (int64_t n_seqs : {1, 3}) {
         test_cases.emplace_back(new test_ssm_conv_step(4, 2304, n_seqs));
@@ -11657,7 +11692,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int64_t n_state : {0, 1, 5, 12}) {
         test_cases.emplace_back(new test_depth_mix(2304, 1, 1, n_state));
+        test_cases.emplace_back(new test_depth_mix(2304, 1, 1, n_state, true, 1));
         test_cases.emplace_back(new test_depth_mix(2304, 7, 3, n_state));
+        test_cases.emplace_back(new test_depth_mix(2304, 7, 3, n_state, true, 3));
         test_cases.emplace_back(new test_depth_mix(100, 33, 4, n_state));
     }
 

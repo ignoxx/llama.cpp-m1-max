@@ -83,6 +83,7 @@ int64_t ggml_metal_op_n_barriers(void);
 void ggml_metal_ane_prepare(ggml_metal_device_t dev, struct ggml_cgraph * gf, void ** event, uint64_t * value);
 int ggml_metal_op_ssm_conv_step     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gate_mix          (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_rms_norm_pair     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rel_bias_table    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv_dyn      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv_split    (ggml_metal_op_t ctx, int idx);

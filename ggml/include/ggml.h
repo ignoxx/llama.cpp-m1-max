@@ -443,6 +443,7 @@ extern "C" {
         GGML_OP_SSM_CONV_SPLIT,
         GGML_OP_ANE_MM,
         GGML_OP_ANE_WAIT,
+        GGML_OP_RMS_NORM_PAIR,
 
         GGML_OP_COUNT,
     };
@@ -2348,6 +2349,16 @@ extern "C" {
             struct ggml_tensor  * states,
             float                 eps);
 
+    // ggml_depth_mix fused with trailing RMSNorm * norm_w ([n_embd] or [n_embd, n_query])
+    GGML_API struct ggml_tensor * ggml_depth_mix_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            struct ggml_tensor  * states,
+            float                 eps,
+            struct ggml_tensor  * norm_w,
+            float                 norm_eps);
+
 #define GGML_ANE_MAX_X 3
 #define GGML_ANE_MAX_W 5
 
@@ -2397,13 +2408,30 @@ extern "C" {
             struct ggml_tensor  * r,
             struct ggml_tensor  * sinks);
 
-    // gated mix: cur - tanh(f)*cur + tanh(g)*msg, all [ne0, ne1, ne2] with contiguous rows (any row strides)
+    // gated mix: cur - tanh(f)*cur + tanh(g)*msg, all [ne0, ne1, ne2] with contiguous rows (any row strides; cur may have ne2 == 1)
     GGML_API struct ggml_tensor * ggml_gate_mix(
             struct ggml_context * ctx,
             struct ggml_tensor  * cur,
             struct ggml_tensor  * msg,
             struct ggml_tensor  * g,
             struct ggml_tensor  * f);
+
+    // ggml_gate_mix fused with trailing RMSNorm * norm_w ([ne0] or [ne0, ne2])
+    GGML_API struct ggml_tensor * ggml_gate_mix_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * g,
+            struct ggml_tensor  * f,
+            struct ggml_tensor  * norm_w,
+            float                 norm_eps);
+
+    // [rms_norm(cur[:, t, i % cur->ne[2]]); rms_norm(msg[:, t, i])] -> [2*ne0, ne1, ne2]
+    GGML_API struct ggml_tensor * ggml_rms_norm_pair(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            float                 eps);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]

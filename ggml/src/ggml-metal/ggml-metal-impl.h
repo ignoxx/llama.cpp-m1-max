@@ -1046,9 +1046,25 @@ typedef struct {
 typedef struct {
     int32_t  ne0;
     int32_t  ne1;
+    int32_t  nc2;    // cur->ne[2] (1 or ne2)
+    int32_t  nw1;    // norm_w->ne[1] (1 or ne2)
+    float    eps;    // norm eps
     uint64_t nb1[5]; // cur, msg, g, f, dst
     uint64_t nb2[5];
+    uint64_t nb_w1;  // norm_w stride
 } ggml_metal_kargs_gate_mix;
+
+typedef struct {
+    int32_t  ne0;
+    int32_t  nc2;    // cur->ne[2] (1 or ne2)
+    float    eps;
+    uint64_t nb_c1;
+    uint64_t nb_c2;
+    uint64_t nb_m1;
+    uint64_t nb_m2;
+    uint64_t nb1;
+    uint64_t nb2;
+} ggml_metal_kargs_rms_norm_pair;
 
 typedef struct {
     int32_t  n;        // taps
@@ -1075,6 +1091,9 @@ typedef struct {
     float    eps;
     int32_t  n_split; // output slices per (token, query)
     int32_t  n_tokens;
+    int32_t  nw1;     // norm_w->ne[1] (1 or n_query)
+    float    norm_eps;
+    uint64_t nb_w1;
 } ggml_metal_kargs_depth_mix;
 
 typedef struct {

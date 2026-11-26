@@ -622,8 +622,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_table(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix(ggml_metal_library_t lib) {
-    const char * name = "kernel_gate_mix_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix(ggml_metal_library_t lib, bool has_norm) {
+    const char * name = has_norm ? "kernel_gate_mix_norm_f32" : "kernel_gate_mix_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair(ggml_metal_library_t lib) {
+    const char * name = "kernel_rms_norm_pair_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -660,15 +671,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_unstage(ggml
     return ggml_metal_library_get_pipeline_plain(lib, "kernel_ane_unstage");
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, int32_t n_state) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, int32_t n_state, bool has_norm) {
     const char * base = "kernel_depth_mix_f32";
     char name[256];
-    snprintf(name, sizeof(name), "%s_ns=%d", base, n_state);
+    snprintf(name, sizeof(name), "%s_ns=%d_n=%d", base, n_state, has_norm ? 1 : 0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         ggml_metal_cv_t cv = ggml_metal_cv_init();
-        ggml_metal_cv_set_int32(cv, n_state, FC_DEPTH_MIX + 0);
+        ggml_metal_cv_set_int32(cv, n_state,  FC_DEPTH_MIX + 0);
+        ggml_metal_cv_set_bool (cv, has_norm, FC_DEPTH_MIX + 1);
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
         ggml_metal_cv_free(cv);
     }
