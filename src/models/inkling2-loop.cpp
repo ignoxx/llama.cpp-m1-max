@@ -75,18 +75,24 @@ void llama_model_inkling2_loop::post_load_data() {
     const int64_t n_embd = hparams.n_embd;
     const int64_t rank   = gate_rank;
 
+    // the controllers are F32 in the GGUF; F16 halves the bytes every looped layer streams (LLAMA_INKLING_CTRL_F32=1 keeps F32)
+    const ggml_type t = getenv("LLAMA_INKLING_CTRL_F32") ? GGML_TYPE_COUNT : GGML_TYPE_F16;
     for (uint32_t il = core_start; il < core_end; ++il) {
         auto & l = loop_layers[il - core_start];
-        const auto & d = l.ctrl_down;
+        auto & d = l.ctrl_down;
         const auto & g = l.ctrl_gain;
         const auto & f = l.ctrl_forget;
 
         l.qkv_down = concat_weights({ d[LOOP_CTRL_Q], d[LOOP_CTRL_K], d[LOOP_CTRL_V] }, { 2*n_embd, rank, 3 },
-                format("blk.%u.loop_qkv_ctrl_down", il).c_str());
+                format("blk.%u.loop_qkv_ctrl_down", il).c_str(), nullptr, t);
         l.ffn_gain_forget = concat_weights({ g[LOOP_CTRL_FFN], f[LOOP_CTRL_FFN] }, { rank, 2*n_embd, 1 },
-                format("blk.%u.loop_ffn_ctrl_gain_forget", il).c_str());
+                format("blk.%u.loop_ffn_ctrl_gain_forget", il).c_str(), nullptr, t);
         l.qkv_gain_forget = concat_weights({ g[LOOP_CTRL_Q], f[LOOP_CTRL_Q], g[LOOP_CTRL_K], f[LOOP_CTRL_K], g[LOOP_CTRL_V], f[LOOP_CTRL_V] },
-                { rank, 2*n_embd, 3 }, format("blk.%u.loop_qkv_ctrl_gain_forget", il).c_str());
+                { rank, 2*n_embd, 3 }, format("blk.%u.loop_qkv_ctrl_gain_forget", il).c_str(), nullptr, t);
+        if (t == GGML_TYPE_F16) {
+            d[LOOP_CTRL_FFN] = concat_weights({ d[LOOP_CTRL_FFN] }, { 2*n_embd, rank, 1 },
+                    format("blk.%u.loop_ffn_ctrl_down.f16", il).c_str(), nullptr, t);
+        }
     }
 }
 

@@ -2333,10 +2333,12 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 }
 
 ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name,
-        const std::function<void(uint8_t * data, size_t nbytes)> & edit) {
+        const std::function<void(uint8_t * data, size_t nbytes)> & edit, ggml_type type_out) {
     GGML_ASSERT(!srcs.empty() && srcs[0]->buffer);
 
     const ggml_type type = srcs[0]->type;
+    const bool to_f16 = type_out == GGML_TYPE_F16 && type == GGML_TYPE_F32;
+    GGML_ASSERT(type_out == GGML_TYPE_COUNT || type_out == type || to_f16);
 
     size_t nbytes = 0;
     for (const ggml_tensor * src : srcs) {
@@ -2351,8 +2353,8 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
     };
     ggml_context_ptr ctx { ggml_init(params) };
 
-    ggml_tensor * dst = ggml_new_tensor_3d(ctx.get(), type, ne[0], ne[1], ne[2]);
-    GGML_ASSERT(ggml_nbytes(dst) == nbytes);
+    ggml_tensor * dst = ggml_new_tensor_3d(ctx.get(), to_f16 ? GGML_TYPE_F16 : type, ne[0], ne[1], ne[2]);
+    GGML_ASSERT(ggml_nbytes(dst) == (to_f16 ? nbytes/2 : nbytes));
     ggml_set_name(dst, name);
 
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(srcs[0]->buffer);
@@ -2371,7 +2373,13 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
     if (edit) {
         edit(data.data(), nbytes);
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, nbytes);
+    if (to_f16) {
+        std::vector<ggml_fp16_t> half(nbytes/sizeof(float));
+        ggml_fp32_to_fp16_row((const float *) data.data(), half.data(), (int64_t) half.size());
+        ggml_backend_tensor_set(dst, half.data(), 0, ggml_nbytes(dst));
+    } else {
+        ggml_backend_tensor_set(dst, data.data(), 0, nbytes);
+    }
 
     std::vector<ggml_backend_buffer_ptr> buffers;
     buffers.emplace_back(std::move(buffer));

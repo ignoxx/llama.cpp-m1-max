@@ -1113,8 +1113,9 @@ protected:
 
     // a new weight with the data of srcs back to back, in the buffer type of srcs[0]; the model owns its buffer
     // edit, if set, changes the concatenated data (raw bytes) before the upload
+    // type_out: GGML_TYPE_F16 stores F32 sources as F16 (after edit), GGML_TYPE_COUNT keeps the source type
     ggml_tensor * concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name,
-            const std::function<void(uint8_t * data, size_t nbytes)> & edit = nullptr);
+            const std::function<void(uint8_t * data, size_t nbytes)> & edit = nullptr, ggml_type type_out = GGML_TYPE_COUNT);
 
     struct impl;
     std::unique_ptr<impl> pimpl;
