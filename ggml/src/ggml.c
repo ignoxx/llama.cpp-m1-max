@@ -5918,6 +5918,71 @@ struct ggml_tensor * ggml_ssm_conv_step_to(
     result->src[3] = residual;
     result->src[4] = state_out;
 
+    ggml_set_op_params_i32(result, 0, 0);
+    ggml_set_op_params_i32(result, 1, 0);
+    ggml_set_op_params_f32(result, 2, 0.0f);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_ssm_conv_step_moe_to(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * moe_w,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * state_out) {
+    const int64_t n       = c->ne[0];
+    const int64_t d_inner = c->ne[1];
+    const int64_t n_seqs  = past->ne[2];
+    const int64_t n_exp   = cur->ne[1];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && moe_w->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(c) && past->nb[0] == sizeof(float) && cur->nb[0] == sizeof(float) && ggml_is_contiguous(moe_w));
+    GGML_ASSERT(past->ne[0] == n - 1 && past->ne[1] == d_inner && cur->ne[0] == d_inner && cur->ne[2] == n_seqs);
+    GGML_ASSERT(moe_w->ne[0] == 1 && moe_w->ne[1] == n_exp && moe_w->ne[2] == n_seqs);
+
+    if (state_out) {
+        GGML_ASSERT(state_out->type == GGML_TYPE_F32 && state_out->nb[0] == sizeof(float));
+        GGML_ASSERT(state_out->ne[0] == (n - 1)*d_inner && ggml_nrows(state_out) == n_seqs);
+    }
+    if (residual) {
+        GGML_ASSERT(residual->type == GGML_TYPE_F32 && residual->nb[0] == sizeof(float) && residual->ne[0] == d_inner && ggml_nrows(residual) == n_seqs);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, state_out ? d_inner : n*d_inner, n_seqs);
+
+    result->op     = GGML_OP_SSM_CONV_STEP;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = c;
+    result->src[3] = residual;
+    result->src[4] = state_out;
+    result->src[5] = moe_w;
+
+    ggml_set_op_params_i32(result, 0, 0);
+    ggml_set_op_params_i32(result, 1, 0);
+    ggml_set_op_params_f32(result, 2, 0.0f);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_ssm_conv_step_norm_to(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * state_out,
+        int32_t               head_dim,
+        int32_t               norm_mode,
+        float                 norm_param) {
+    GGML_ASSERT(norm_mode == 1 || norm_mode == 2);
+    GGML_ASSERT(head_dim > 0 && c->ne[1] % head_dim == 0);
+    struct ggml_tensor * result = ggml_ssm_conv_step_to(ctx, past, cur, c, NULL, state_out);
+    ggml_set_op_params_i32(result, 0, head_dim);
+    ggml_set_op_params_i32(result, 1, norm_mode);
+    ggml_set_op_params_f32(result, 2, norm_param);
     return result;
 }
 

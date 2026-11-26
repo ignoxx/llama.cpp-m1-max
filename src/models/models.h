@@ -2586,7 +2586,11 @@ struct llama_model_inkling2 : public llama_model_base {
                 llm_graph_input_rs * inp,
                 int64_t offset,
                 bool taps_rev = false,
-                ggml_tensor * residual = nullptr);
+                ggml_tensor * residual = nullptr,
+                ggml_tensor * moe_w = nullptr,
+                int32_t head_dim = 0,
+                int32_t norm_mode = 0,
+                float   norm_param = 0.0f);
         ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl,
                 ggml_tensor * norm_w = nullptr, float norm_eps = 0.0f);
         // out[j] = w[j]*x[w_in[j]] ([N_j, n_tokens]); with LLAMA_ANE_TOKENS=n the first n tokens run on the Apple Neural

@@ -644,8 +644,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair(gg
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_step(ggml_metal_library_t lib) {
-    const char * name = "kernel_ssm_conv_step_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_step(ggml_metal_library_t lib, bool has_norm) {
+    const char * name = has_norm ? "kernel_ssm_conv_step_norm_f32" : "kernel_ssm_conv_step_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

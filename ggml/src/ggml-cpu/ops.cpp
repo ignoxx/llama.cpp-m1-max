@@ -10298,18 +10298,62 @@ void ggml_compute_forward_rms_norm_pair(
 void ggml_compute_forward_ssm_conv_step(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    const ggml_tensor * past = dst->src[0];
-    const ggml_tensor * cur  = dst->src[1];
-    const ggml_tensor * c    = dst->src[2];
-    const ggml_tensor * res  = dst->src[3];
-    const ggml_tensor * sto  = dst->src[4]; // optional: the next past goes here instead of after y
+    const ggml_tensor * past  = dst->src[0];
+    const ggml_tensor * cur   = dst->src[1];
+    const ggml_tensor * c     = dst->src[2];
+    const ggml_tensor * res   = dst->src[3];
+    const ggml_tensor * sto   = dst->src[4]; // optional: the next past goes here instead of after y
+    const ggml_tensor * moe_w = dst->src[5]; // optional: [1, n_exp, n_seqs] MoE weights
 
     const int64_t n       = c->ne[0];
     const int64_t d_inner = c->ne[1];
     const int64_t n_seqs  = past->ne[2];
+    const int64_t n_exp   = moe_w ? cur->ne[1] : 1;
+
+    const int32_t head_dim   = ggml_get_op_params_i32(dst, 0);
+    const int32_t norm_mode  = ggml_get_op_params_i32(dst, 1);
+    const float   norm_param = ggml_get_op_params_f32(dst, 2);
+
+    if (norm_mode != 0) {
+        const int64_t n_heads = d_inner / head_dim;
+        for (int64_t s = 0; s < n_seqs; ++s) {
+            const float * x  = (const float *) ((const char *) cur->data + s*cur->nb[1]);
+            float       * y  = (float *) ((char *) dst->data + s*dst->nb[1]);
+            float       * st = sto ? (float *) ((char *) sto->data + s*sto->nb[1]) : y + d_inner;
+
+            for (int64_t h = params->ith; h < n_heads; h += params->nth) {
+                float ss = 0.0f;
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    const int64_t r = h*head_dim + d;
+                    const float * p  = (const float *) ((const char *) past->data + r*past->nb[1] + s*past->nb[2]);
+                    const float * cw = (const float *) ((const char *) c->data + r*c->nb[1]);
+                    float sumf = 0.0f;
+                    for (int64_t k = 0; k < n - 1; ++k) {
+                        sumf += p[k]*cw[k];
+                    }
+                    sumf += x[r]*cw[n - 1];
+                    y[r] = sumf;
+                    ss += sumf*sumf;
+
+                    for (int64_t k = 0; k < n - 2; ++k) {
+                        st[r*(n - 1) + k] = p[k + 1];
+                    }
+                    st[r*(n - 1) + n - 2] = x[r];
+                }
+                const float scale = norm_mode == 1
+                    ? norm_param / std::max(sqrtf(ss), norm_param)
+                    : 1.0f / sqrtf(ss/head_dim + norm_param);
+                for (int64_t d = 0; d < head_dim; ++d) {
+                    y[h*head_dim + d] *= scale;
+                }
+            }
+        }
+        return;
+    }
 
     for (int64_t s = 0; s < n_seqs; ++s) {
-        const float * x  = (const float *) ((const char *) cur->data + s*cur->nb[1]);
+        const float * x  = (const float *) ((const char *) cur->data + s*(moe_w ? cur->nb[2] : cur->nb[1]));
+        const float * mw = moe_w ? (const float *) ((const char *) moe_w->data + s*moe_w->nb[2]) : nullptr;
         float       * y  = (float *) ((char *) dst->data + s*dst->nb[1]);
         float       * st = sto ? (float *) ((char *) sto->data + s*sto->nb[1]) : y + d_inner;
 
@@ -10317,17 +10361,26 @@ void ggml_compute_forward_ssm_conv_step(
             const float * p  = (const float *) ((const char *) past->data + r*past->nb[1] + s*past->nb[2]);
             const float * cw = (const float *) ((const char *) c->data + r*c->nb[1]);
 
+            float xr = 0.0f;
+            if (moe_w) {
+                for (int64_t e = 0; e < n_exp; ++e) {
+                    xr += ((const float *) ((const char *) x + e*cur->nb[1]))[r] * mw[e];
+                }
+            } else {
+                xr = x[r];
+            }
+
             float sumf = 0.0f;
             for (int64_t k = 0; k < n - 1; ++k) {
                 sumf += p[k]*cw[k];
             }
-            sumf += x[r]*cw[n - 1];
+            sumf += xr*cw[n - 1];
             y[r] = res ? sumf + ((const float *) ((const char *) res->data + s*res->nb[1]))[r] : sumf;
 
             for (int64_t k = 0; k < n - 2; ++k) {
                 st[r*(n - 1) + k] = p[k + 1];
             }
-            st[r*(n - 1) + n - 2] = x[r];
+            st[r*(n - 1) + n - 2] = xr;
         }
     }
 }

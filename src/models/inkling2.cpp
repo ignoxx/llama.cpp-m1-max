@@ -288,7 +288,11 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         llm_graph_input_rs * inp,
         int64_t offset,
         bool taps_rev,
-        ggml_tensor * residual) {
+        ggml_tensor * residual,
+        ggml_tensor * moe_w,
+        int32_t head_dim,
+        int32_t norm_mode,
+        float   norm_param) {
     const int64_t n_conv       = hparams.n_shortconv_l_cache;
     const int64_t n_channels   = cur->ne[0];
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
@@ -315,7 +319,14 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         const size_t row_size = state->nb[1];
         ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, 1, row_size,
                 inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
-        ggml_tensor * out = ggml_ssm_conv_step_to(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, dynamic ? nullptr : residual, cell);
+        ggml_tensor * out;
+        if (moe_w) {
+            out = ggml_ssm_conv_step_moe_to(ctx0, past, cur, moe_w, w, residual, cell);
+        } else if (norm_mode != 0 && !has_dynamic) {
+            out = ggml_ssm_conv_step_norm_to(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, cell, head_dim, norm_mode, norm_param);
+        } else {
+            out = ggml_ssm_conv_step_to(ctx0, past, ggml_reshape_2d(ctx0, cur, n_channels, 1), w, dynamic ? nullptr : residual, cell);
+        }
         ggml_build_forward_expand(gf, out);
         if (has_dynamic) {
             out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
@@ -690,14 +701,28 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             }
         }
 
-        ggml_tensor * Kcur = convolve(proj[3], layer.attn_k_conv, k_taps, state, history, recr, 0, taps_rev);
-        ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv, v_taps, state, history, recr, n_embd_k_gqa, taps_rev);
+        const auto & folded_map = static_cast<const llama_model_inkling2 &>(model).conv_folded;
+        const bool fuse_kv_norm = is_swa && n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+                folded_map.count(layer.attn_k_conv) && folded_map.count(layer.attn_v_conv) && !getenv("LLAMA_CONV_STEP_DISABLE");
+
+        ggml_tensor * Kcur = convolve(proj[3], layer.attn_k_conv, k_taps, state, history, recr, 0, taps_rev, nullptr, nullptr,
+                fuse_kv_norm ? (int32_t) n_embd_head : 0, fuse_kv_norm ? 1 : 0, hparams.f_qk_clip);
+        ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv, v_taps, state, history, recr, n_embd_k_gqa, taps_rev, nullptr, nullptr,
+                fuse_kv_norm ? (int32_t) n_embd_head : 0, fuse_kv_norm ? 2 : 0, hparams.f_norm_rms_eps);
         ggml_tensor * Rcur = proj[2];
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
-        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+        Kcur = fuse_kv_norm ? ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens)
+                            : clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
+        Vcur = fuse_kv_norm ? ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens)
+                            : ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
         Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+
+        if (fuse_kv_norm) {
+            // expand Qcur and Rcur alongside Kcur and Vcur so all four run in one concurrent wave
+            ggml_build_forward_expand(gf, Qcur);
+            ggml_build_forward_expand(gf, Rcur);
+        }
 
         if (!is_swa) {
             Qcur = ggml_mul(ctx0, Qcur, tau);
@@ -761,6 +786,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query, layer.ffn_norm, hparams.f_norm_rms_eps), n_embd, n_tokens);
     }
 
+    const auto & ffn_folded = static_cast<const llama_model_inkling2 &>(model).conv_folded;
+    const bool fuse_moe_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+            ffn_folded.count(layer.ffn_post_conv) && !getenv("LLAMA_CONV_STEP_DISABLE");
+    ggml_tensor * moe_w = nullptr;
+
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
             nullptr,
@@ -774,9 +804,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID,
             il,
             nullptr,
-            layer.ffn_gate_up_exps);
+            layer.ffn_gate_up_exps,
+            nullptr,
+            nullptr,
+            1e-5f,
+            fuse_moe_conv ? &moe_w : nullptr);
 
-    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, false, ffn_inp);
+    cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, false, ffn_inp, moe_w);
     cb(cur, "l_out", il);
 
     return cur;

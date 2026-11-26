@@ -1982,6 +1982,25 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
 
     const int nth = 256;
 
+    // few tokens with n_rel==16 and many heads: share bias loads across 12 heads per TG with 64-thread bin chunks
+    if (op->ne[2] < 16 && bias->ne[0] == 16 && op->ne[1] >= 12) {
+        const int nth_small = 64;
+        args.n_head_tg = 12;
+        auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib, false);
+        const size_t smem = GGML_PAD((args.n_head_tg*bias->ne[0] + args.n_head_tg)*sizeof(float), 16);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bias),  1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),     2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks), 3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+        ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth_small - 1)/nth_small, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth_small, 1, 1);
+        return 1;
+    }
+
     // few tokens: one bin per thread per head, without threadgroup memory
     if (op->ne[2] < 16) {
         auto pipeline = ggml_metal_library_get_pipeline_rel_bias_table(lib, true);
@@ -2043,7 +2062,7 @@ int ggml_metal_op_gate_mix(ggml_metal_op_t ctx, int idx) {
 
     if (has_norm) {
         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(norm_w), 6);
-        const int nth = std::min(512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        const int nth = std::min(op->ne[0] % 4 == 0 ? 256 : 512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
         const size_t smem = GGML_PAD((nth/32)*sizeof(float), 16);
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
         ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], 1, nth, 1, 1);
@@ -2079,7 +2098,7 @@ int ggml_metal_op_rms_norm_pair(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_rms_norm_pair(lib);
 
-    const int nth = std::min(512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int nth = std::min(msg->ne[0] % 4 == 0 ? 256 : 512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     const size_t smem = GGML_PAD((nth/32)*sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2100,27 +2119,37 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    const ggml_tensor * past = op->src[0];
-    const ggml_tensor * cur  = op->src[1];
-    const ggml_tensor * c    = op->src[2];
+    const ggml_tensor * past  = op->src[0];
+    const ggml_tensor * cur   = op->src[1];
+    const ggml_tensor * c     = op->src[2];
+    const ggml_tensor * moe_w = op->src[5];
+
+    const int32_t head_dim   = ggml_get_op_params_i32(op, 0);
+    const int32_t norm_mode  = ggml_get_op_params_i32(op, 1);
+    const float   norm_param = ggml_get_op_params_f32(op, 2);
 
     ggml_metal_kargs_ssm_conv_step args = {
-        /*.n       =*/ (int32_t) c->ne[0],
-        /*.d_inner =*/ (int32_t) c->ne[1],
-        /*.nb_p1   =*/ past->nb[1],
-        /*.nb_p2   =*/ past->nb[2],
-        /*.nb_x1   =*/ cur->nb[1],
-        /*.nb_c1   =*/ c->nb[1],
-        /*.nb1     =*/ op->nb[1],
-        /*.has_res =*/ op->src[3] != nullptr,
-        /*.nb_r1   =*/ op->src[3] ? op->src[3]->nb[1] : 0,
-        /*.has_sto =*/ op->src[4] != nullptr,
-        /*.nb_s1   =*/ op->src[4] ? op->src[4]->nb[1] : 0,
+        /*.n          =*/ (int32_t) c->ne[0],
+        /*.d_inner    =*/ (int32_t) c->ne[1],
+        /*.nb_p1      =*/ past->nb[1],
+        /*.nb_p2      =*/ past->nb[2],
+        /*.nb_x1      =*/ cur->nb[1],
+        /*.nb_x2      =*/ moe_w ? cur->nb[2] : 0,
+        /*.nb_c1      =*/ c->nb[1],
+        /*.nb1        =*/ op->nb[1],
+        /*.has_res    =*/ op->src[3] != nullptr,
+        /*.nb_r1      =*/ op->src[3] ? op->src[3]->nb[1] : 0,
+        /*.has_sto    =*/ op->src[4] != nullptr,
+        /*.nb_s1      =*/ op->src[4] ? op->src[4]->nb[1] : 0,
+        /*.n_exp      =*/ moe_w ? (int32_t) cur->ne[1] : 1,
+        /*.nb_m2      =*/ moe_w ? moe_w->nb[2] : 0,
+        /*.head_dim   =*/ head_dim,
+        /*.norm_mode  =*/ norm_mode,
+        /*.norm_param =*/ norm_param,
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_step(lib);
-
-    const int nth = 256;
+    const bool has_norm = norm_mode != 0;
+    auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_step(lib, has_norm);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -2130,8 +2159,21 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3] ? op->src[3] : op), 5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4] ? op->src[4] : op), 6);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe_w ? moe_w : op),          7);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (c->ne[1] + nth - 1)/nth, past->ne[2], 1, nth, 1, 1);
+    if (has_norm) {
+        int nth = 32;
+        while (nth < head_dim && nth < 256) {
+            nth *= 2;
+        }
+        nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        const size_t smem = GGML_PAD((nth/32)*sizeof(float), 16);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, c->ne[1]/head_dim, past->ne[2], 1, nth, 1, 1);
+    } else {
+        const int nth = 256;
+        ggml_metal_encoder_dispatch_threadgroups(enc, (c->ne[1] + nth - 1)/nth, past->ne[2], 1, nth, 1, 1);
+    }
 
     return 1;
 }
@@ -2398,7 +2440,7 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, args.n_state, has_norm);
 
-    const int nth = std::min(512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int nth = std::min(cur->ne[0] % 4 == 0 ? 256 : 512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     const size_t smem = GGML_PAD((nth/32 + 1)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);

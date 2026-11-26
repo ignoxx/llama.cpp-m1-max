@@ -1067,17 +1067,23 @@ typedef struct {
 } ggml_metal_kargs_rms_norm_pair;
 
 typedef struct {
-    int32_t  n;        // taps
+    int32_t  n;          // taps
     int32_t  d_inner;
-    uint64_t nb_p1;    // past strides
+    uint64_t nb_p1;      // past strides
     uint64_t nb_p2;
-    uint64_t nb_x1;    // cur, per seq
-    uint64_t nb_c1;    // weights, per channel
-    uint64_t nb1;      // dst, per seq
-    int32_t  has_res;  // add the residual to y
-    uint64_t nb_r1;    // residual, per seq
-    int32_t  has_sto;  // write the next past to the state_out buffer instead of after y
-    uint64_t nb_s1;    // state_out, per seq
+    uint64_t nb_x1;      // cur stride (per seq if n_exp==1, per expert if n_exp>1)
+    uint64_t nb_x2;      // cur stride per seq if n_exp>1
+    uint64_t nb_c1;      // weights, per channel
+    uint64_t nb1;        // dst, per seq
+    int32_t  has_res;    // add the residual to y
+    uint64_t nb_r1;      // residual, per seq
+    int32_t  has_sto;    // write the next past to the state_out buffer instead of after y
+    uint64_t nb_s1;      // state_out, per seq
+    int32_t  n_exp;      // >1: fuse MoE weighted sum over src1 [d_inner, n_exp, n_seqs] with moe_w
+    uint64_t nb_m2;      // moe_w stride per seq
+    int32_t  head_dim;   // per-head norm dim (when norm_mode != 0)
+    int32_t  norm_mode;  // 0: none, 1: L2 clip (threshold=norm_param), 2: RMS norm (eps=norm_param)
+    float    norm_param;
 } ggml_metal_kargs_ssm_conv_step;
 
 typedef struct {
