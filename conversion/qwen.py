@@ -947,10 +947,16 @@ class DFlashModel(Qwen3Model):
 
         target_layer_ids = dflash_config.get("target_layer_ids", self.hparams.get("target_layer_ids", []))
         if target_layer_ids:
-            # layer input i + 1 is layer i's output; a tap at num_target_layers (Inkling 2: "48" of 48 visits) is the final
-            # hidden state, which the target graph keeps at layer input index n_layer
-            n_target = dflash_config.get("num_target_layers", self.hparams.get("num_target_layers"))
-            extract_layer_ids = [min(i + 1, n_target) if n_target else i + 1 for i in target_layer_ids]
+            # layer input i + 1 is layer i's output. Inkling 2's draft names layer inputs instead: tap L is the input of
+            # visit L (the output of visit L - 1), and tap 48 (num_target_layers) the final norm's rows, which the
+            # target graph keeps at layer input index n_layer (as Splash reads the released draft: 5, 23, 41, 48)
+            target_arch = None
+            if self.target_model_dir is not None:
+                target_arch = get_model_architecture(ModelBase.load_hparams(self.target_model_dir, False), ModelType.TEXT)
+            if target_arch is not None and target_arch.startswith("Inkling2"):
+                extract_layer_ids = list(target_layer_ids)
+            else:
+                extract_layer_ids = [i + 1 for i in target_layer_ids]
             self.gguf_writer.add_target_layers(extract_layer_ids)
 
         use_sliding_window = self.hparams.get("use_sliding_window", False) or dflash_config.get("use_swa", False)
