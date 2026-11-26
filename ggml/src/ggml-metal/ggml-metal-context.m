@@ -715,7 +715,10 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 acc_gpu  += (gpu_end - gpu_start)*1e6;
                 acc_wall += t_prev_start ? (double) (t_enc_start - t_prev_start) : 0.0;
                 t_prev_start = t_enc_start;
-                if (++acc_n == timing_n) {
+                if (timing_n == 1) { // experiment: one line per graph, for grouping by graph size offline
+                    fprintf(stderr, "mg %d %lld %.0f\n", gf->n_nodes, (long long) t_enc, (gpu_end - gpu_start)*1e6);
+                    acc_enc = acc_gpu = acc_wall = 0; acc_n = 0; t_prev_start = 0;
+                } else if (++acc_n == timing_n) {
                     const int64_t nb = ggml_metal_op_n_barriers();
                     GGML_LOG_INFO("metal timing: %d graphs, %d nodes: CPU encode %.0f us, GPU busy %.0f us, graph-to-graph %.0f us, %.0f barriers/graph\n",
                             acc_n, gf->n_nodes, acc_enc/acc_n, acc_gpu/acc_n, acc_wall/(acc_n - 1), (double) (nb - n_barriers_prev)/acc_n);

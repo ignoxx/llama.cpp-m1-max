@@ -984,6 +984,9 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
 };
 
 // DFlash: block-diffusion drafting with a draft-side KV cache injection
+// experiment: DFLASH2_PROF=1 prints the mean wall time of the draft's feature injection and drafting passes
+static struct { int64_t inj_us = 0, inj_n = 0, inj_rows = 0, drf_us = 0, drf_n = 0; bool on = getenv("DFLASH2_PROF") != nullptr; } g_dfprof;
+
 struct common_speculative_impl_draft_dflash : public common_speculative_impl {
     common_params_speculative_draft params;
 
@@ -1271,6 +1274,7 @@ public:
                         batch_inject.add_embd_row(row, pos_arr, seq_id, false);
                     }
 
+                    const int64_t t_inj = ggml_time_us();
                     const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch_inject.get());
                     if (rc != 0) {
                         LOG_ERR("%s: llama_process(ctx_dft) failed rc=%d (n_tokens=%d, offset=%d)\n",
@@ -1278,6 +1282,7 @@ public:
                         return false;
                     }
                     store_context_features(seq_id, n_chunk);
+                    if (g_dfprof.on) { llama_synchronize(ctx_dft); g_dfprof.inj_us += ggml_time_us() - t_inj; g_dfprof.inj_n++; g_dfprof.inj_rows += n_chunk; }
                     continue;
                 }
 
@@ -1856,10 +1861,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
+        const int64_t t_drf = ggml_time_us();
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
+        }
+        if (g_dfprof.on) {
+            llama_get_embeddings_nextn(ctx_dft);
+            g_dfprof.drf_us += ggml_time_us() - t_drf;
+            if (++g_dfprof.drf_n % 200 == 0) {
+                fprintf(stderr, "dfprof: inject %.2f ms (%.1f rows), draft %.2f ms\n", g_dfprof.inj_us / 1e3 / std::max<int64_t>(1, g_dfprof.inj_n),
+                        (double) g_dfprof.inj_rows / std::max<int64_t>(1, g_dfprof.inj_n), g_dfprof.drf_us / 1e3 / g_dfprof.drf_n);
+            }
         }
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
@@ -1945,6 +1959,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     break;
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            // experiment: DFLASH2_DUMP=<file> appends each cycle's pos0, anchor, chain and raw lattice rows (tree simulation)
+            static FILE * dump = getenv("DFLASH2_DUMP") ? fopen(getenv("DFLASH2_DUMP"), "ab") : nullptr;
+            if (dump) {
+                int32_t hdr[3] = { (int32_t) dp.pos0, (int32_t) dp.id_last, (int32_t) result.size() };
+                int32_t res[16] = {};
+                for (size_t k = 0; k < result.size() && k < 16; ++k) res[k] = result[k];
+                const int32_t rows = n_block_tokens - 1, width = selector_top_k * (selector_top_k + 1);
+                fwrite(hdr, sizeof(hdr), 1, dump); fwrite(res, sizeof(res), 1, dump);
+                fwrite(&rows, 4, 1, dump); fwrite(&width, 4, 1, dump);
+                for (int32_t i = 1; i <= rows; ++i) fwrite(lattice + (size_t) (beg + i) * n_embd_dec, 4, width, dump);
+                fflush(dump);
             }
 
             if (result.size() < (size_t) params.n_min) {
