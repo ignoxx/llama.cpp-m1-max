@@ -159,12 +159,27 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
 
 void llama_model_inkling2::post_load_data() {
     for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto & layer = layers[il];
         if (!hparams.is_swa(il)) {
-            const auto & layer = layers[il];
             attn_qkv_inp_norm[il] = concat_weights(
                     { layer.attn_q_inp_norm, layer.attn_k_inp_norm, layer.attn_v_inp_norm },
                     { hparams.n_embd, 3, 1 },
                     format("blk.%d.attn_qkv_inp_norm", il).c_str());
+        }
+        if (!getenv("LLAMA_QGRS_DISABLE") &&
+                layer.wq->type == layer.wqkv_gate->type &&
+                layer.wq->type == layer.attn_rel->type &&
+                layer.wq->type == layer.attn_sink_proj->type &&
+                layer.wq->ne[0] == layer.wqkv_gate->ne[0] &&
+                layer.wq->ne[0] == layer.attn_rel->ne[0] &&
+                layer.wq->ne[0] == layer.attn_sink_proj->ne[0] &&
+                !get_w_scale(layer.wq) && !get_w_scale(layer.wqkv_gate) &&
+                !get_w_scale(layer.attn_rel) && !get_w_scale(layer.attn_sink_proj)) {
+            const int64_t n_qgrs = layer.wq->ne[1] + layer.wqkv_gate->ne[1] + layer.attn_rel->ne[1] + layer.attn_sink_proj->ne[1];
+            attn_qgrs[il] = concat_weights(
+                    { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.attn_sink_proj },
+                    { layer.wq->ne[0], n_qgrs, 1 },
+                    format("blk.%d.attn_qgrs", il).c_str());
         }
     }
 
@@ -668,14 +683,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // self-attention
     {
-        // the dense input projections, split between the ANE and the GPU when enabled
-        ggml_tensor * proj[5];
-        {
-            ggml_tensor * const pw[5] = { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.wk, layer.wv };
-            const int pin[5] = { 0, 0, 0, 1, 2 };
-            ane_proj(inputs, 3, pw, pin, 5, proj);
-        }
-        ggml_tensor * Qcur = proj[0];
         // the dynamic taps in reverse lag order when post_load_data made the reversed projections
         const auto & rev = static_cast<const llama_model_inkling2 &>(model).conv_proj_rev;
         auto conv_proj = [&](ggml_tensor * proj) {
@@ -684,16 +691,58 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         };
         const bool taps_rev = !is_swa && rev.count(layer.attn_k_conv_proj) && rev.count(layer.attn_v_conv_proj);
 
+        const auto & qgrs_map = static_cast<const llama_model_inkling2 &>(model).attn_qgrs;
+        static const int n_ane = getenv("LLAMA_ANE_TOKENS") ? atoi(getenv("LLAMA_ANE_TOKENS")) : 0;
+        const bool ane_active = n_ane > 0 && n_tokens >= n_ane + 64;
+        const bool use_qgrs = !ane_active && (!loras || loras->empty()) && qgrs_map.count(ip) && !getenv("LLAMA_QGRS_DISABLE");
+
+        ggml_tensor * proj[5];
         ggml_tensor * k_taps = is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_k_conv_proj), inputs[1]);
         ggml_tensor * v_taps = is_swa ? nullptr : build_lora_mm(conv_proj(layer.attn_v_conv_proj), inputs[2]);
-        ggml_tensor * sinks  = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+        ggml_tensor * sinks  = nullptr;
+        ggml_tensor * Qcur   = nullptr;
+        ggml_tensor * Rcur   = nullptr;
 
-        // all projections of the layer inputs next to each other in the graph: they are independent, so the GPU runs them
-        // in one concurrent phase instead of one per consumer chain (fewer barriers, decode)
-        for (ggml_tensor * t : { proj[0], proj[1], proj[2], proj[3], proj[4], k_taps, v_taps, sinks }) {
-            if (t) {
-                ggml_build_forward_expand(gf, t);
+        if (use_qgrs) {
+            ggml_tensor * qgrs = build_lora_mm(qgrs_map.at(ip), inputs[0]);
+            proj[3] = build_lora_mm(layer.wk, inputs[1]);
+            proj[4] = build_lora_mm(layer.wv, inputs[2]);
+
+            for (ggml_tensor * t : { qgrs, proj[3], proj[4], k_taps, v_taps }) {
+                if (t) {
+                    ggml_build_forward_expand(gf, t);
+                }
             }
+
+            const int64_t nq = layer.wq->ne[1];
+            const int64_t ng = layer.wqkv_gate->ne[1];
+            const int64_t nr = layer.attn_rel->ne[1];
+            const int64_t ns = layer.attn_sink_proj->ne[1];
+            const size_t  es = ggml_element_size(qgrs);
+
+            Qcur    = ggml_view_3d(ctx0, qgrs, n_embd_head,        n_head, n_tokens, n_embd_head*es,        qgrs->nb[1], 0);
+            proj[1] = ggml_view_2d(ctx0, qgrs, ng,                         n_tokens,                        qgrs->nb[1], nq*es);
+            Rcur    = ggml_view_3d(ctx0, qgrs, hparams.n_relative, n_head, n_tokens, hparams.n_relative*es, qgrs->nb[1], (nq + ng)*es);
+            sinks   = ggml_view_2d(ctx0, qgrs, ns,                         n_tokens,                        qgrs->nb[1], (nq + ng + nr)*es);
+        } else {
+            // the dense input projections, split between the ANE and the GPU when enabled
+            {
+                ggml_tensor * const pw[5] = { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.wk, layer.wv };
+                const int pin[5] = { 0, 0, 0, 1, 2 };
+                ane_proj(inputs, 3, pw, pin, 5, proj);
+            }
+            sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
+
+            // all projections of the layer inputs next to each other in the graph: they are independent, so the GPU runs them
+            // in one concurrent phase instead of one per consumer chain (fewer barriers, decode)
+            for (ggml_tensor * t : { proj[0], proj[1], proj[2], proj[3], proj[4], k_taps, v_taps, sinks }) {
+                if (t) {
+                    ggml_build_forward_expand(gf, t);
+                }
+            }
+            Qcur  = ggml_reshape_3d(ctx0, proj[0], n_embd_head,        n_head, n_tokens);
+            Rcur  = ggml_reshape_3d(ctx0, proj[2], hparams.n_relative, n_head, n_tokens);
+            sinks = ggml_reshape_2d(ctx0, sinks,   n_head,                     n_tokens);
         }
 
         const auto & folded_map = static_cast<const llama_model_inkling2 &>(model).conv_folded;
@@ -704,14 +753,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 fuse_kv_norm ? (int32_t) n_embd_head : 0, fuse_kv_norm ? 1 : 0, hparams.f_qk_clip);
         ggml_tensor * Vcur = convolve(proj[4], layer.attn_v_conv, v_taps, state, history, recr, n_embd_k_gqa, taps_rev, nullptr, nullptr,
                 fuse_kv_norm ? (int32_t) n_embd_head : 0, fuse_kv_norm ? 2 : 0, hparams.f_norm_rms_eps);
-        ggml_tensor * Rcur = proj[2];
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+        Qcur = clip(Qcur, layer.attn_q_clip, hparams.f_qk_clip);
         Kcur = fuse_kv_norm ? ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens)
                             : clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, hparams.f_qk_clip);
         Vcur = fuse_kv_norm ? ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens)
                             : ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+        Rcur = clip(Rcur, layer.attn_rel_clip, hparams.f_relative_clip);
 
         if (is_swa) {
             // expand Qcur and Rcur alongside Kcur and Vcur so all four run in one concurrent wave
@@ -733,10 +781,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * table;
         if (ggml_is_contiguous(Rcur) && !getenv("LLAMA_REL_TABLE_UNFUSED")) {
             // r on the bias table, the zero bin past the extent and the sink in one op
-            table = ggml_rel_bias_table(ctx0, layer.attn_rel_bias, Rcur, ggml_reshape_2d(ctx0, sinks, n_head, n_tokens));
+            table = ggml_rel_bias_table(ctx0, layer.attn_rel_bias, Rcur, sinks);
         } else {
             table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
-            table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            table = ggml_sub(ctx0, table, ggml_view_3d(ctx0, sinks, 1, n_head, n_tokens, sinks->nb[0], sinks->nb[1], 0));
         }
 
         // one zero tensor per head count for the whole graph

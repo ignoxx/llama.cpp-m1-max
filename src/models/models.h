@@ -2544,6 +2544,9 @@ struct llama_model_inkling2 : public llama_model_base {
     // full-attention layers: {attn_q_inp_norm, attn_k_inp_norm, attn_v_inp_norm} stacked as [n_embd, 3], keyed by physical layer
     std::unordered_map<int, ggml_tensor *> attn_qkv_inp_norm;
 
+    // {wq, wqkv_gate, attn_rel, attn_sink_proj} stacked along ne[1] (all share inputs[0]), keyed by physical layer
+    std::unordered_map<int, ggml_tensor *> attn_qgrs;
+
     void post_load_data() override;
 
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
