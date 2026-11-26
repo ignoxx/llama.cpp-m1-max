@@ -94,6 +94,13 @@ void llama_model_inkling2_loop::post_load_data() {
                     format("blk.%u.loop_ffn_ctrl_down.f16", il).c_str(), nullptr, t);
         }
     }
+
+    std::vector<const ggml_tensor *> mq;
+    mq.reserve(loop_layers.size());
+    for (const auto & l : loop_layers) {
+        mq.push_back(l.msg_query);
+    }
+    loop_msg_queries = concat_weights(mq, { n_embd, (int64_t) loop_layers.size()*LOOP_CTRL_COUNT, 1 }, "loop_msg_queries");
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
@@ -127,6 +134,7 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             cur = prelude;
             blocks = prelude_blocks;
         }
+        ggml_tensor * pass_msgs = (pass > 0 && m.loop_msg_queries) ? mix(bank, bank_out, m.loop_msg_queries) : nullptr;
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             res->t_layer_inp[visit++] = cur;
@@ -135,7 +143,11 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            ggml_tensor * msgs = pass_msgs
+                ? ggml_view_3d(ctx0, pass_msgs, hparams.n_embd, n_tokens, LOOP_CTRL_COUNT,
+                        pass_msgs->nb[1], pass_msgs->nb[2], (ip - start)*LOOP_CTRL_COUNT*pass_msgs->nb[2])
+                : mix(bank, bank_out, loop.msg_query);
+            cur = build_layer(il, ip, cur, blocks, msgs, &loop);
         }
     }
 

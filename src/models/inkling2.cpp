@@ -496,11 +496,45 @@ void llama_model_inkling2::graph::ane_proj(ggml_tensor * const * x, int n_x, ggm
 }
 
 void llama_model_inkling2::graph::prebuild_histories() {
-    for (int il = 0; il < (int) hparams.n_layer(); ++il) {
-        ggml_tensor * h = build_rs(recr, recr->mctx->get_r_l(il), hparams.n_embd_r(), ubatch.n_seqs);
-        h = ggml_reshape_3d(ctx0, h, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, ubatch.n_seqs);
+    const int n_layers = (int) hparams.n_layer();
+    const int32_t state_size = hparams.n_embd_r();
+    const int32_t n_seqs     = ubatch.n_seqs;
+    const auto * kv_state    = recr->mctx;
+    const uint32_t n_rs      = kv_state->get_n_rs();
+    const uint32_t rs_head   = kv_state->get_head();
+    const int32_t  rs_zero   = kv_state->get_rs_z();
+
+    // Expand all zero-fills first (one concurrent wave), then all state gathers (one concurrent wave),
+    // instead of interleaving fill + get_rows per layer (which inserts a barrier after every layer).
+    std::vector<ggml_tensor *> states_vec(n_layers);
+    for (int il = 0; il < n_layers; ++il) {
+        ggml_tensor * s = kv_state->get_r_l(il);
+        ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
+        states_vec[il] = states;
+
+        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
+        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+    }
+
+    const int64_t i0 = n_rs - recr->s_copy->ne[0];
+    std::vector<ggml_tensor *> extras;
+    extras.reserve(n_layers);
+    for (int il = 0; il < n_layers; ++il) {
+        ggml_tensor * s = kv_state->get_r_l(il);
+        ggml_tensor * states_all = ggml_get_rows(ctx0, states_vec[il], recr->s_copy);
+        ggml_tensor * h = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
+        h = ggml_reshape_3d(ctx0, h, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, n_seqs);
         ggml_build_forward_expand(gf, h);
         histories[il] = h;
+
+        if (n_rs > (uint32_t) n_seqs) {
+            ggml_tensor * states_extra = ggml_view_2d(ctx0, states_all, state_size, n_rs - n_seqs, states_all->nb[1], (n_seqs - i0)*states_all->nb[1]);
+            extras.push_back(ggml_cpy(ctx0, states_extra,
+                    ggml_view_2d(ctx0, s, state_size, (n_rs - n_seqs), s->nb[1], (rs_head + n_seqs)*s->nb[1])));
+        }
+    }
+    for (ggml_tensor * cpy : extras) {
+        ggml_build_forward_expand(gf, cpy);
     }
 }
 
@@ -534,8 +568,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
-        for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], (is_swa ? 0 : j)*mixed->nb[2]);
+        if (is_swa) {
+            inputs[0] = inputs[1] = inputs[2] = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], 0);
+        } else {
+            for (int j = 0; j < 3; ++j) {
+                inputs[j] = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], j*mixed->nb[2]);
+            }
         }
     }
 

@@ -2640,6 +2640,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;
+    // all loop_layers[i].msg_query stacked along ne1: [n_embd, (core_end - core_start)*LOOP_CTRL_COUNT]
+    ggml_tensor * loop_msg_queries = nullptr;
 
     struct graph : public llama_model_inkling2::graph {
         graph(const llm_graph_params & params);
