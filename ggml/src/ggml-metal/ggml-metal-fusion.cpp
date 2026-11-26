@@ -898,9 +898,53 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
     GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
 };
 
+// UNARY (sigmoid) + MUL: other * sigmoid(gate), same-shape F32 contiguous rows
+static bool ggml_metal_fusion_check_unary_sigmoid_mul(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * un  = nodes[0];
+    const ggml_tensor * mul = nodes[1];
+
+    if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || un->src[1]) {
+        return false;
+    }
+
+    const ggml_tensor * gate  = un->src[0];
+    const ggml_tensor * other = (mul->src[0] == un) ? mul->src[1] : mul->src[0];
+
+    if (other == un) {
+        return false;
+    }
+
+    if (mul->type != GGML_TYPE_F32 || other->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(other, mul) || !ggml_are_same_shape(gate, mul)) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous_rows(other) || !ggml_is_contiguous_rows(gate) || !ggml_is_contiguous_rows(mul)) {
+        return false;
+    }
+
+    return true;
+}
+
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_l2_norm_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_mul_l2_norm_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
+static const std::vector<ggml_op> ops_unary_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -954,6 +998,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_UNARY_SIGMOID_MUL, ops_unary_sigmoid_mul, {}, false, ggml_metal_fusion_check_unary_sigmoid_mul },
 };
 
 // ---- alloc deps -----------------------------------------------------------

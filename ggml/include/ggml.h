@@ -2392,6 +2392,17 @@ extern "C" {
             struct ggml_tensor  * c_w,
             struct ggml_tensor  * taps);
 
+    // ggml_ssm_conv_split with optional output scale, residual add, and direct state-cache update into state_out
+    GGML_API struct ggml_tensor * ggml_ssm_conv_split_to(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * c_w,
+            struct ggml_tensor  * taps,
+            struct ggml_tensor  * residual,
+            struct ggml_tensor  * state_out,
+            float                 out_scale);
+
     // causal depthwise conv with per-token taps per head: y[c, t] = sum_k x[k + t, c]*(c_w[k, c] + taps[k, c/(d_inner/n_head), t])
     // x [d_conv - 1 + n_t, d_inner, 1] (one sequence), c_w [d_conv, d_inner], taps [d_conv, n_head, n_t] -> [d_inner, n_t]
     GGML_API struct ggml_tensor * ggml_ssm_conv_dyn(

@@ -1185,6 +1185,8 @@ kernel void kernel_ssm_conv_split_f32(
         device const char * cur,
         device const char * cw,
         device const char * taps,
+        device const char * res,
+        device       char * sto,
         device       char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
@@ -1206,5 +1208,18 @@ kernel void kernel_ssm_conv_split_f32(
         const float xv = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
         sumf += xv*(args.has_taps ? w[k] + tp[k] : w[k]);
     }
+    sumf *= args.out_scale;
+    if (args.has_res) {
+        sumf += ((device const float *) (res + t*args.nb_r1))[c];
+    }
     ((device float *) (dst + t*args.nb1))[c] = sumf;
+
+    if (args.has_sto && t == 0) {
+        device float * st = (device float *) sto + c*(n - 1);
+        const int n_t = args.n_t;
+        for (int k = 0; k < n - 1; ++k) {
+            const int j = n_t + k;
+            st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+        }
+    }
 }

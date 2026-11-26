@@ -10137,11 +10137,14 @@ void ggml_compute_forward_ssm_conv_split(
     const ggml_tensor * cur  = dst->src[1];
     const ggml_tensor * cw   = dst->src[2];
     const ggml_tensor * taps = dst->src[3];
+    const ggml_tensor * res  = dst->src[4];
+    const ggml_tensor * sto  = dst->src[5];
 
     const int64_t n       = cw->ne[0];
     const int64_t d_inner = cw->ne[1];
     const int64_t n_t     = dst->ne[1];
     const int64_t per_h   = taps ? d_inner/taps->ne[1] : 1;
+    const float out_scale = ggml_get_op_params_f32(dst, 0);
 
     for (int64_t c = params->ith; c < d_inner; c += params->nth) {
         const float * p = (const float *) ((const char *) past->data + c*past->nb[1]);
@@ -10154,7 +10157,18 @@ void ggml_compute_forward_ssm_conv_split(
                 const float xv = j < n - 1 ? p[j] : ((const float *) ((const char *) cur->data + (j - (n - 1))*cur->nb[1]))[c];
                 sumf += xv*(tp ? w[k] + tp[k] : w[k]);
             }
+            sumf *= out_scale;
+            if (res) {
+                sumf += ((const float *) ((const char *) res->data + t*res->nb[1]))[c];
+            }
             ((float *) ((char *) dst->data + t*dst->nb[1]))[c] = sumf;
+        }
+        if (sto) {
+            float * st = (float *) sto->data + c*(n - 1);
+            for (int64_t k = 0; k < n - 1; ++k) {
+                const int64_t j = n_t + k;
+                st[k] = j < n - 1 ? p[j] : ((const float *) ((const char *) cur->data + (j - (n - 1))*cur->nb[1]))[c];
+            }
         }
     }
 }

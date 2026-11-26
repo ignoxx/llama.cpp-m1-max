@@ -2452,6 +2452,42 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_met
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_sigmoid_mul(
+        ggml_metal_library_t lib, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
+    char base[256];
+    char name[256];
+
+    const char * t0_str = ggml_type_name(src0->type);
+    const char * t1_str = ggml_type_name(src1->type);
+    const char * t_str  = ggml_type_name(dst->type);
+
+    const bool is_c4 = (src0->ne[0] % 4 == 0) && (src1->ne[0] % 4 == 0);
+    const bool is_cb = src0->ne[0] != src1->ne[0];
+    const bool is_rb = ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && (ggml_nrows(src1) == 1) && ggml_nelements(dst) < 65536;
+
+    snprintf(base, 256, "kernel_bin_fuse_%s_%s_%s%s", t0_str, t1_str, t_str, is_c4 ? "_4" : "");
+    snprintf(name, 256, "%s_op=4_nf=1_rb=%d_cb=%d", base, is_rb, is_cb);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, 4,     FC_BIN + 0);
+        ggml_metal_cv_set_int16(cv, 1,     FC_BIN + 1);
+        ggml_metal_cv_set_bool (cv, is_rb, FC_BIN + 2);
+        ggml_metal_cv_set_bool (cv, is_cb, FC_BIN + 3);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.c4  = is_c4;
+    res.cnt = is_rb;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_l2_norm(ggml_metal_library_t lib, const ggml_tensor * op) {
     assert(op->op == GGML_OP_L2_NORM);
 

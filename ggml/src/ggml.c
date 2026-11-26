@@ -5737,6 +5737,18 @@ struct ggml_tensor * ggml_ssm_conv_split(
         struct ggml_tensor  * cur,
         struct ggml_tensor  * c_w,
         struct ggml_tensor  * taps) {
+    return ggml_ssm_conv_split_to(ctx, past, cur, c_w, taps, NULL, NULL, 1.0f);
+}
+
+struct ggml_tensor * ggml_ssm_conv_split_to(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c_w,
+        struct ggml_tensor  * taps,
+        struct ggml_tensor  * residual,
+        struct ggml_tensor  * state_out,
+        float                 out_scale) {
     const int64_t d_conv  = c_w->ne[0];
     const int64_t d_inner = c_w->ne[1];
     const int64_t n_t     = cur->ne[1];
@@ -5748,14 +5760,26 @@ struct ggml_tensor * ggml_ssm_conv_split(
         GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps));
         GGML_ASSERT(taps->ne[0] == d_conv && d_inner % taps->ne[1] == 0 && taps->ne[2] == n_t);
     }
+    if (residual) {
+        GGML_ASSERT(residual->type == GGML_TYPE_F32 && residual->nb[0] == sizeof(float) &&
+                residual->ne[0] == d_inner && residual->ne[1] == n_t && ggml_is_matrix(residual));
+    }
+    if (state_out) {
+        GGML_ASSERT(state_out->type == GGML_TYPE_F32 && ggml_is_contiguous(state_out) &&
+                ggml_nelements(state_out) == (d_conv - 1)*d_inner);
+    }
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);
+
+    ggml_set_op_params_f32(result, 0, out_scale);
 
     result->op     = GGML_OP_SSM_CONV_SPLIT;
     result->src[0] = past;
     result->src[1] = cur;
     result->src[2] = c_w;
     result->src[3] = taps;
+    result->src[4] = residual;
+    result->src[5] = state_out;
 
     return result;
 }

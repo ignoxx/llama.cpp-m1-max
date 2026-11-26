@@ -45,6 +45,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_L2_NORM_SCALE,     // L2_NORM + SCALE
     GGML_METAL_FUSION_MUL_L2_NORM_SCALE, // MUL (row-broadcast weight) + L2_NORM + SCALE
+    GGML_METAL_FUSION_UNARY_SIGMOID_MUL, // UNARY (sigmoid) + MUL
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

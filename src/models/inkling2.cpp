@@ -335,26 +335,21 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         return out;
     }
 
-    // a batch of one sequence that fills the next state, the weights folded: the conv reads [past; cur] in place
-    // (no transposed window), the next state is the last n_conv - 1 tokens of cur
-    if (n_seqs == 1 && n_tokens >= n_conv - 1 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) &&
+    // a batch of one sequence, the weights folded: the conv reads [past; cur] in place, writes the next state
+    // straight into its cache cell, and fuses output scale and residual add (works for any n_tokens >= 2, including pp2)
+    if (n_seqs == 1 && n_tokens >= 2 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) &&
             ggml_is_contiguous(cur) && (!dynamic || ggml_is_contiguous(dynamic)) && !getenv("LLAMA_CONV_SPLIT_DISABLE")) {
         ggml_tensor * past2 = ggml_view_2d(ctx0, history, n_conv - 1, n_channels, history->nb[1], offset*history->nb[1]);
         ggml_tensor * cur2  = ggml_reshape_2d(ctx0, cur, n_channels, n_tokens);
         ggml_tensor * taps  = dynamic ? ggml_reshape_3d(ctx0, dynamic, n_conv, dynamic->ne[0]/n_conv, n_tokens) : nullptr;
 
-        ggml_tensor * out = ggml_ssm_conv_split(ctx0, past2, cur2, it->second, taps);
-
         const size_t row_size = state->nb[1];
-        ggml_tensor * cell = ggml_view_2d(ctx0, state, n_conv - 1, n_channels, (n_conv - 1)*ggml_element_size(state),
+        ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_channels, 1, row_size,
                 inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
-        ggml_tensor * tail = ggml_view_2d(ctx0, cur2, n_channels, n_conv - 1, cur2->nb[1], (n_tokens - (n_conv - 1))*cur2->nb[1]);
-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_transpose(ctx0, tail), cell));
-
-        if (has_dynamic) {
-            out = ggml_scale(ctx0, out, 1.0f/sqrtf(2*n_conv + 1));
-        }
-        return residual ? ggml_add(ctx0, residual, out) : out;
+        const float out_scale = has_dynamic ? 1.0f/sqrtf(2*n_conv + 1) : 1.0f;
+        ggml_tensor * out = ggml_ssm_conv_split_to(ctx0, past2, cur2, it->second, taps, residual, cell, out_scale);
+        ggml_build_forward_expand(gf, out);
+        return out;
     }
 
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
@@ -718,7 +713,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                             : ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
         Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
 
-        if (fuse_kv_norm) {
+        if (is_swa) {
             // expand Qcur and Rcur alongside Kcur and Vcur so all four run in one concurrent wave
             ggml_build_forward_expand(gf, Qcur);
             ggml_build_forward_expand(gf, Rcur);

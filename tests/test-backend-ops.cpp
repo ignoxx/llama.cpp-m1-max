@@ -2432,14 +2432,15 @@ struct test_l2_norm_clip : public test_case {
 // GGML_OP_SSM_CONV_SPLIT, past as a channel slice of a wider history as in the graph
 struct test_ssm_conv_split : public test_case {
     const int64_t n, d_inner, n_head, n_t;
-    const bool with_taps;
+    const bool with_taps, with_res, with_sto;
 
     std::string vars() override {
-        return VARS_TO_STR5(n, d_inner, n_head, n_t, with_taps);
+        return VARS_TO_STR7(n, d_inner, n_head, n_t, with_taps, with_res, with_sto);
     }
 
-    test_ssm_conv_split(int64_t n = 4, int64_t d_inner = 1024, int64_t n_head = 8, int64_t n_t = 7, bool with_taps = true)
-        : n(n), d_inner(d_inner), n_head(n_head), n_t(n_t), with_taps(with_taps) {}
+    test_ssm_conv_split(int64_t n = 4, int64_t d_inner = 1024, int64_t n_head = 8, int64_t n_t = 7,
+            bool with_taps = true, bool with_res = false, bool with_sto = false)
+        : n(n), d_inner(d_inner), n_head(n_head), n_t(n_t), with_taps(with_taps), with_res(with_res), with_sto(with_sto) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * hist = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n - 1, 3*d_inner);
@@ -2447,8 +2448,14 @@ struct test_ssm_conv_split : public test_case {
         ggml_tensor * cur  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);
         ggml_tensor * cw   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, d_inner);
         ggml_tensor * taps = with_taps ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_head, n_t) : nullptr;
-        ggml_tensor * out = ggml_ssm_conv_split(ctx, past, cur, cw, taps);
+        ggml_tensor * res  = with_res  ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t) : nullptr;
+        ggml_tensor * sto  = with_sto  ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n - 1)*d_inner) : nullptr;
+        const float scale  = with_taps ? 0.33333334f : 1.0f;
+        ggml_tensor * out = ggml_ssm_conv_split_to(ctx, past, cur, cw, taps, res, sto, scale);
         ggml_set_name(out, "out");
+        if (sto) {
+            return ggml_concat(ctx, ggml_reshape_1d(ctx, out, d_inner*n_t), sto, 0);
+        }
         return out;
     }
 };
@@ -11665,8 +11672,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (bool taps : {false, true}) {
         test_cases.emplace_back(new test_ssm_conv_split(4, 1024, 8, 1, taps));
         test_cases.emplace_back(new test_ssm_conv_split(4, 1024, 8, 2, taps));
+        test_cases.emplace_back(new test_ssm_conv_split(4, 1024, 8, 2, taps, true,  true));
+        test_cases.emplace_back(new test_ssm_conv_split(4, 2304, 8, 8, taps, true,  true));
         test_cases.emplace_back(new test_ssm_conv_split(4, 2304, 8, 512, taps));
-        test_cases.emplace_back(new test_ssm_conv_split(3, 30, 3, 5, taps));
+        test_cases.emplace_back(new test_ssm_conv_split(3, 30, 3, 5, taps, false, true));
     }
     test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 1));
     test_cases.emplace_back(new test_ssm_conv_dyn(4, 1024, 8, 512));

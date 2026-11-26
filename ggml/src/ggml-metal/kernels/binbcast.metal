@@ -51,6 +51,10 @@ kernel void kernel_bin_fuse_impl(
             if (FC_OP == 3) {
                 dst_row[i0] = src0_row[i0] / src1_row[i1];
             }
+
+            if (FC_OP == 4) {
+                dst_row[i0] = src0_row[i0] * (T(1.0f) / (T(1.0f) + exp(-src1_row[i1])));
+            }
         } else {
             T0 res = src0_row[i0];
 
@@ -116,6 +120,10 @@ kernel void kernel_bin_fuse_impl(
 
                 if (FC_OP == 3) {
                     dst_ptr[i0] = src0_ptr[i0] / src1_ptr[i10];
+                }
+
+                if (FC_OP == 4) {
+                    dst_ptr[i0] = src0_ptr[i0] * (T(1.0f) / (T(1.0f) + exp(-src1_ptr[i10])));
                 }
             }
         } else {

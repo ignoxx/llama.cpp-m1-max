@@ -1021,11 +1021,15 @@ typedef struct {
     int32_t  n_t;
     int32_t  per_h;    // channels per head (taps)
     int32_t  has_taps;
+    int32_t  has_res;
+    int32_t  has_sto;
+    float    out_scale;
     uint64_t nb_p1;    // past, per channel
     uint64_t nb_x1;    // cur, per token
     uint64_t nb_c1;    // weights, per channel
     uint64_t nb_t1;    // taps, per head
     uint64_t nb_t2;    //       per token
+    uint64_t nb_r1;    // residual, per token
     uint64_t nb1;      // dst, per token
 } ggml_metal_kargs_ssm_conv_split;
 
