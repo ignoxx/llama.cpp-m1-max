@@ -1148,7 +1148,7 @@ void kernel_mul_mv_t_t_4_disp(
         ushort tiisg,
         ushort sgitg) {
     switch (args.nr0) {
-      //case 1: kernel_mul_mv_t_t_4_impl<T0, T1, 1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); break;
+        case 1: kernel_mul_mv_t_t_4_impl<T0, T1, 1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); break;
         case 2: kernel_mul_mv_t_t_4_impl<T0, T1, 2, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); break;
       //case 3: kernel_mul_mv_t_t_4_impl<T0, T1, 3, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); break;
       //case 4: kernel_mul_mv_t_t_4_impl<T0, T1, 4, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); break;
@@ -1243,6 +1243,82 @@ template [[host_name("kernel_mul_mv_f16_f16_short")]]  kernel mul_mv_t_t_short_t
 template [[host_name("kernel_mul_mv_bf16_f32_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<bfloat, float>;
 template [[host_name("kernel_mul_mv_bf16_bf16_short")]] kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<bfloat, bfloat>;
 template [[host_name("kernel_mul_mv_f32_bf16_short")]]  kernel mul_mv_t_t_short_t kernel_mul_mv_t_t_short<float,  bfloat>;
+#endif
+
+// Vectorized mat-vec for small K (32 <= ne00 <= 256, ne00 % 4 == 0): L lanes per row, 32/L rows per simdgroup,
+// coalesced vec4 loads and warp-only shuffle reduction (no threadgroup memory or barriers).
+template<typename T0, typename T1, short L>
+kernel void kernel_mul_mv_t_t_small_k(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    using T04 = typename value_type_4<T0>::type;
+    using T14 = typename value_type_4<T1>::type;
+
+    constexpr short RPSG = N_SIMDWIDTH / L;
+
+    const short row_in_sg = tiisg / L;
+    const short lx        = tiisg % L;
+
+    const int r0 = tgpig.x*args.nr0 + sgitg*RPSG + row_in_sg;
+    const int r1 = tgpig.y;
+    const int im = tgpig.z;
+
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    const uint i12 = im%FC_mul_mv_ne12;
+    const uint i13 = im/FC_mul_mv_ne12;
+
+    const uint64_t offset0 = (uint64_t) r0*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
+    const uint64_t offset1 = (uint64_t) r1*args.nb11 + (i12             )*args.nb12 + (i13             )*args.nb13;
+
+    device const T04 * x4 = (device const T04 *) (src0 + offset0);
+    device const T14 * y4 = (device const T14 *) (src1 + offset1);
+
+    const int n4 = args.ne00 / 4;
+
+    float sum = 0.0f;
+    for (int i = lx; i < n4; i += L) {
+        sum += dot(float4(x4[i]), float4(y4[i]));
+    }
+
+    FOR_UNROLL (short o = L / 2; o >= 1; o >>= 1) {
+        sum += simd_shuffle_xor(sum, o);
+    }
+
+    if (lx == 0) {
+        device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+        dst_f32[r0] = sum;
+    }
+}
+
+typedef decltype(kernel_mul_mv_t_t_small_k<half, float, 4>) mul_mv_t_t_small_k_t;
+
+template [[host_name("kernel_mul_mv_f32_f32_sk4")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float, float, 4>;
+template [[host_name("kernel_mul_mv_f16_f32_sk4")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  float, 4>;
+template [[host_name("kernel_mul_mv_f16_f16_sk4")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  half,  4>;
+template [[host_name("kernel_mul_mv_f32_f32_sk8")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float, float, 8>;
+template [[host_name("kernel_mul_mv_f16_f32_sk8")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  float, 8>;
+template [[host_name("kernel_mul_mv_f16_f16_sk8")]]   kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  half,  8>;
+template [[host_name("kernel_mul_mv_f32_f32_sk16")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float, float, 16>;
+template [[host_name("kernel_mul_mv_f16_f32_sk16")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  float, 16>;
+template [[host_name("kernel_mul_mv_f16_f16_sk16")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<half,  half,  16>;
+#if defined(GGML_METAL_HAS_BF16)
+template [[host_name("kernel_mul_mv_bf16_f32_sk4")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, float,  4>;
+template [[host_name("kernel_mul_mv_bf16_bf16_sk4")]] kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, bfloat, 4>;
+template [[host_name("kernel_mul_mv_f32_bf16_sk4")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float,  bfloat, 4>;
+template [[host_name("kernel_mul_mv_bf16_f32_sk8")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, float,  8>;
+template [[host_name("kernel_mul_mv_bf16_bf16_sk8")]] kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, bfloat, 8>;
+template [[host_name("kernel_mul_mv_f32_bf16_sk8")]]  kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float,  bfloat, 8>;
+template [[host_name("kernel_mul_mv_bf16_f32_sk16")]] kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, float,  16>;
+template [[host_name("kernel_mul_mv_bf16_bf16_sk16")]]kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<bfloat, bfloat, 16>;
+template [[host_name("kernel_mul_mv_f32_bf16_sk16")]] kernel mul_mv_t_t_small_k_t kernel_mul_mv_t_t_small_k<float,  bfloat, 16>;
 #endif
 
 template<int nr0, typename args_t>

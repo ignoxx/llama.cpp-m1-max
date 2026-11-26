@@ -1158,9 +1158,24 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                     nr0 = 32;
                     nr1 = 1;
                     suffix = "_short";
+                } else if (ne00 <= 256 && ne00 % 4 == 0 &&
+                        op->src[0]->nb[1] % (4*ggml_type_size(tsrc0)) == 0 &&
+                        op->src[1]->nb[1] % (4*ggml_type_size(tsrc1)) == 0) {
+                    nsg = 2;
+                    nr1 = 1;
+                    if (ne00 <= 64) {
+                        nr0 = nsg * 8;
+                        suffix = "_sk4";
+                    } else if (ne00 <= 128) {
+                        nr0 = nsg * 4;
+                        suffix = "_sk8";
+                    } else {
+                        nr0 = nsg * 2;
+                        suffix = "_sk16";
+                    }
                 } else {
                     nsg = std::min(4, (ne00 + 127) / 128);
-                    nr0 = 2;
+                    nr0 = (ne00 % 4 == 0 && ne00 >= 1024 && (int64_t) ne01 * ne12 * ne13 <= 256) ? 1 : 2;
                     nr1 = 1;
                     smem = 32*sizeof(float)*nr0;
                     suffix = ne00 % 4 == 0 ? "_4" : "";
