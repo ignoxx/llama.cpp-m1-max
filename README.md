@@ -1,4 +1,58 @@
-# llama.cpp
+# llama.cpp — Apple M1 Max (32 GB / 24-Core GPU) Edition
+
+> **Custom Metal-fused `llama.cpp` fork** tailored for **MacBook Pro 14" Apple M1 Max (24-core GPU, 32 GB unified memory, 400 GB/s bandwidth, 48 MB SLC)**.
+>
+> All optimizations are **100% lossless** (exact same model weights and quantization — no quant reduction).
+
+## Target Machine
+
+| Spec | Value |
+|---|---|
+| **Chip** | Apple M1 Max (`MTLGPUFamilyApple7`) |
+| **GPU** | 24-core GPU (48 MB System-Level Cache) |
+| **Memory** | 32 GB Unified Memory (400 GB/s) |
+| **Primary Workload** | Local long-context inference (up to 128K ctx) & speculative decoding (DFlash2 / Inkling 2 Mini IQ4_NL) |
+
+## Performance Highlights (Inkling 2 Mini `IQ4_NL`, `-fa 1 -lm mlock`)
+
+| Benchmark | Pre-tuning Fork (`115b307eb`) | This Engine (`main`) | Gain |
+|---|---:|---:|---:|
+| **Metal dispatches / decode token** | 2,028 | **1,411** | **-30.4%** (-617 dispatches) |
+| **Short-ctx decode (`tg128`)** | 43.72 t/s | **46.8+ t/s** | **+7.1%** |
+| **Speculative verify (`pp2`)** | 56.15 t/s | **66.0 t/s** | **+17.5%** |
+| **Speculative verify (`pp4`)** | 86.27 t/s | **92.1 t/s** | **+6.8%** |
+| **Speculative verify (`pp8`)** | 110.45 t/s | **117.7 t/s** | **+6.6%** |
+| **Long-ctx decode (`tg64 @ 32K`, f16 KV)** | 33.58 t/s | **36.64 t/s** | **+9.1%** |
+| **Long-ctx verify (`pp8 @ 32K`, f16 KV)** | 84.27 t/s | **88.47 t/s** | **+5.0%** |
+
+## Key Custom Metal & Graph Optimizations
+
+- **Fused `MUL_MAT_ID (IQ4_NL) + GLU (SITU)`** (`kernel_mul_mv_id_situ_iq4_nl_f32`): pairs `(gate, up)` rows in a single pass, halves `src1` activation loads, eliminates the `[2304, 8, n_tok]` intermediate round-trip, and removes 43 dispatches/barriers per token.
+- **Load-time stacked `attn_qgrs` projection**: concatenates `wq + wqkv_gate + attn_rel + attn_sink_proj` (`Q8_0`) at model load and slices zero-copy strided views (-144 dispatches/tok).
+- **Fused `UNARY (sigmoid) + MUL`** (`GGML_METAL_FUSION_UNARY_SIGMOID_MUL`) in `binbcast.metal`.
+- **Fused `depth_mix + norm`, `gate_mix + norm` (with SWA broadcast), and `rms_norm_pair`** in `ssm.metal`.
+- **Fused `moe_reduce + ssm_conv_step`**, SWA K/V `conv + norm`, and extended `ssm_conv_split_to` (direct state-cache update, scale, residual, and `pp2` support).
+- **Vectorized small-K (`32..256`) & skinny-N (`nr0=1`) F32/F16/BF16 mat-vec kernels** + batched per-pass loop `msg_query` and grouped recurrent state fills/gathers.
+- **Long-context `q8_0` KV FlashAttention**: routes 1-token `q8_0` KV (`ne11 >= 8192`) to `fa_gqa` MMA kernel.
+
+## Build (macOS / Apple Silicon)
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j 10 --target llama-server llama-bench llama-cli
+```
+
+## Runtime Escape Hatches (A/B & Debugging)
+
+Every major fusion can be toggled off at runtime without rebuilding:
+- `LLAMA_QGRS_DISABLE=1` — disable stacked `attn_qgrs` attention projections
+- `GGML_METAL_MMID_SITU_DISABLE=1` — disable fused `MUL_MAT_ID (IQ4_NL) + GLU (SITU)`
+- `LLAMA_GATE_MIX_DISABLE=1` — disable fused `gate_mix + norm` / `rms_norm_pair`
+- `LLAMA_CONV_STEP_DISABLE=1` / `LLAMA_CONV_SPLIT_DISABLE=1` — disable fused short-conv kernels
+
+---
+
+# Upstream `llama.cpp`
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
 
