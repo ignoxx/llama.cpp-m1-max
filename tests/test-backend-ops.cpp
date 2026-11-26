@@ -13210,6 +13210,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 128, 128, 4096, {1, 1}, {2, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, 128, 256, 4096, {1, 1}, {1, 1}));
 
+    // few-token expert mat-vec grouped by expert (Metal kernel_mul_mv_id_grp): 2-8 tokens, 8 experts each out of 16 or
+    // 128 (many shared experts vs few), broadcast and per-slot inputs, rows not a multiple of the row block
+    for (int n_mats : {16, 128}) {
+        for (bool b : {false, true}) {
+            for (int n : {2, 4, 5, 8}) {
+                test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, n_mats, 8, b, 200, n, 256));
+            }
+        }
+    }
+
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1, 64, 256, {1,  1}, {1, 1}));
     }

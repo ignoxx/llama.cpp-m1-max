@@ -2959,6 +2959,169 @@ kernel void kernel_mul_mv_iq4_nl_f32(
     kernel_mul_mv_iq4_nl_f32_impl<N_R0_IQ4_NL, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// Expert mat-vec for a few tokens (speculative verify), grouped by expert: threadgroup z = e takes expert e, finds the
+// (token, slot) pairs routed to it (none: it exits) and streams its weight rows once for all of them (up to NT tokens),
+// instead of once per pair as kernel_mul_mv_id does. Same lane layout as kernel_mul_mv_iq4_nl_f32_impl (NR0 rows per row
+// group, LK lanes along K). The host dispatches z over the experts plus one: the last threadgroup zeroes the outputs of
+// the pairs without an expert (id -1)
+template<int NR0, short LK, short NT>
+kernel void kernel_mul_mv_id_grp_iq4_nl_f32(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+
+    threadgroup half * shmem_h = (threadgroup half *) shmem;           // the IQ4_NL values [32]
+    threadgroup int  * sel     = (threadgroup int  *) (shmem + 64);    // expert, pair count, pairs [NT]
+
+    const int n_pairs = args.nei0*args.nei1;
+    const int k = tgpig.z;
+
+    auto pair_id = [&](int p) {
+        return ((device const int32_t *) (ids + (p/args.nei0)*args.nbi1))[p%args.nei0];
+    };
+
+    if (sgitg == 0) {
+        // the pairs of expert k, or for the last threadgroup the pairs without an expert
+        const bool zero_tg = k == args.ne02;
+        const int  expert  = zero_tg ? -1 : k;
+        int cnt = 0;
+        for (int p0 = 0; p0 < n_pairs; p0 += 32) {
+            const int  p     = p0 + tiisg;
+            const bool match = p < n_pairs && (zero_tg ? pair_id(p) < 0 : pair_id(p) == expert);
+            const int  pos   = cnt + (int) simd_prefix_exclusive_sum((int) match);
+            if (match && pos < NT) {
+                sel[2 + pos] = p;
+            }
+            cnt += (int) simd_sum((int) match);
+        }
+        if (tiisg == 0) {
+            sel[0] = zero_tg ? -2 : expert;
+            sel[1] = min(cnt, (int) NT);
+        }
+    }
+
+    shmem_h[tiisg] = (half) kvalues_iq4nl_f[tiisg%16];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int expert = sel[0];
+    const int n      = sel[1];
+    if (expert == -1 || n == 0) {
+        return;
+    }
+
+    constexpr short RG = 16/LK; // row groups per simdgroup
+
+    const short rg = (tiisg/2)/LK;
+    const int first_row = ((tgpig.x*NSG + sgitg)*RG + rg)*NR0;
+
+    // the token inputs and outputs of the pairs
+    device const float * yb[NT];
+    device       float * dp[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        const int p    = sel[2 + min((int) t, n - 1)];
+        const int slot = p%args.nei0;
+        const int tok  = p/args.nei0;
+        yb[t] = (device const float *) (src1 + (slot%args.ne11)*args.nb11 + tok*args.nb12);
+        dp[t] = (device       float *) dst + slot*args.ne0 + (int64_t) tok*args.ne1*args.ne0;
+    }
+
+    if (expert == -2) {
+        // pairs without an expert: zero outputs, as kernel_mul_mv_id does
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < n && tiisg % (2*LK) == 0) {
+                for (short row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
+                    dp[t][first_row + row] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    device const block_iq4_nl * x = (device const block_iq4_nl *) (src0s + expert*args.nb02 + (uint64_t) min(first_row, args.ne01 - 1)*args.nb01);
+
+    const int nb   = args.ne00/QK4_NL;
+    const int ns01 = args.nb01/args.nb00;
+
+    const short ix = (tiisg/2)%LK;
+    const short it = tiisg%2;
+
+    const int row_base = min(first_row, args.ne01 - 1);
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        yb[t] += ix*QK4_NL + it*8;
+    }
+
+    float sumf[NR0][NT];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            sumf[row][t] = 0.0f;
+        }
+    }
+
+    uint32_t aux32[2];
+    thread const uint8_t * q8 = (thread const uint8_t *) aux32;
+
+    for (int ib = ix; ib < nb; ib += LK) {
+        // all rows' weights of the block, decoded once (scale folded in)
+        half4 qf[NR0][4];
+        FOR_UNROLL (short row = 0; row < NR0; row++) {
+            device const block_iq4_nl & xb = x[(min(first_row + row, args.ne01 - 1) - row_base)*ns01 + ib];
+            device const uint16_t * q4 = (device const uint16_t *)(xb.qs + 8*it);
+            const half d = xb.d;
+
+            aux32[0] = q4[0] | (q4[1] << 16);
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf[row][0] = d*half4(shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]);
+            qf[row][1] = d*half4(shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]);
+
+            aux32[0] = q4[2] | (q4[3] << 16);
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf[row][2] = d*half4(shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]);
+            qf[row][3] = d*half4(shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]);
+        }
+
+        // then one token at a time
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < n) {
+                device const float4 * y4 = (device const float4 *) yb[t];
+                const half4 y0 = (half4) y4[0], y1 = (half4) y4[4], y2 = (half4) y4[1], y3 = (half4) y4[5];
+                FOR_UNROLL (short row = 0; row < NR0; row++) {
+                    const half4 acc = y0*qf[row][0] + y1*qf[row][1] + y2*qf[row][2] + y3*qf[row][3];
+                    sumf[row][t] += (float) acc[0] + (float) acc[1] + (float) acc[2] + (float) acc[3];
+                }
+                yb[t] += LK*QK4_NL;
+            }
+        }
+    }
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            float v = sumf[row][t];
+            for (short o = LK; o >= 1; o >>= 1) {
+                v += simd_shuffle_xor(v, o);
+            }
+            if (t < n && tiisg % (2*LK) == 0 && first_row + row < args.ne0) {
+                dp[t][first_row + row] = v;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_grp_iq4_nl_f32<N_R0_IQ4_NL_ID, N_LK_IQ4_NL_ID, 2>) kernel_mul_mv_id_grp_t;
+
+template [[host_name("kernel_mul_mv_id_grp_iq4_nl_f32_nt2")]] kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp_iq4_nl_f32<N_R0_IQ4_NL_ID, N_LK_IQ4_NL_ID, 2>;
+template [[host_name("kernel_mul_mv_id_grp_iq4_nl_f32_nt4")]] kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp_iq4_nl_f32<N_R0_IQ4_NL_ID, N_LK_IQ4_NL_ID, 4>;
+template [[host_name("kernel_mul_mv_id_grp_iq4_nl_f32_nt8")]] kernel kernel_mul_mv_id_grp_t kernel_mul_mv_id_grp_iq4_nl_f32<N_R0_IQ4_NL_ID, N_LK_IQ4_NL_ID, 8>;
+
 template<int NR0, typename args_t>
 void kernel_mul_mv_iq4_xs_f32_impl(
         args_t args,

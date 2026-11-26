@@ -3675,7 +3675,13 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
-        auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
+        // a few tokens: one threadgroup per distinct expert streams its rows once for all the tokens routed to it
+        // experimental, opt-in with GGML_METAL_MV_ID_GRP=1: slower than per-pair on M1 Max so far (registers; random tokens share few experts)
+        static const bool grp_enabled = getenv("GGML_METAL_MV_ID_GRP") && atoi(getenv("GGML_METAL_MV_ID_GRP")) != 0;
+        const bool use_grp = grp_enabled && op->src[0]->type == GGML_TYPE_IQ4_NL && ne21 >= 2 && ne21 <= 8 &&
+            ne00 % (32*N_LK_IQ4_NL_ID) == 0; // whole IQ4_NL blocks per lane
+        auto pipeline = use_grp ? ggml_metal_library_get_pipeline_mul_mv_id_grp(lib, op, ne21 <= 2 ? 2 : ne21 <= 4 ? 4 : 8)
+                                : ggml_metal_library_get_pipeline_mul_mv_id(lib, op);
 
         const int nr0 = pipeline.nr0;
         const int nr1 = pipeline.nr1;
@@ -3722,7 +3728,11 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        if (op->src[0]->type == GGML_TYPE_F32 ||
+        if (use_grp) {
+            // z: one threadgroup per expert (the unused ones exit), plus one for the pairs without an expert
+            const int64_t nz = ne02 + 1;
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), 1, nz, 32, nsg, 1);
+        } else if (op->src[0]->type == GGML_TYPE_F32 ||
             op->src[0]->type == GGML_TYPE_F16 ||
             op->src[0]->type == GGML_TYPE_BF16 ||
             op->src[0]->type == GGML_TYPE_Q8_0) {
