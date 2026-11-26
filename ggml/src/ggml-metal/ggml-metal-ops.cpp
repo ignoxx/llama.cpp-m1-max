@@ -3844,6 +3844,69 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
         }
     } else {
+        static const bool situ_disable = getenv("GGML_METAL_MMID_SITU_DISABLE") && atoi(getenv("GGML_METAL_MMID_SITU_DISABLE")) != 0;
+        int n_fuse_situ = 1;
+        const ggml_metal_fusion * fusion = (!situ_disable && ctx->use_fusion())
+                ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse_situ)
+                : nullptr;
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_ID_SITU) {
+            ctx->count_fusions(fusion);
+            ggml_tensor * glu = ctx->node(idx + 1);
+            ggml_metal_buffer_id bid_glu = ggml_metal_get_buffer_id(glu);
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_situ(lib, op);
+            const int nr0 = pipeline.nr0;
+            const int nsg = pipeline.nsg;
+
+            const int32_t swp = ggml_get_op_params_i32(glu, 1);
+            const float alpha = ggml_get_op_params_f32(glu, 2);
+            const float limit = ggml_get_op_params_f32(glu, 3);
+
+            ggml_metal_kargs_mul_mv_id_situ args = {
+                /* .base = */ {
+                    /*.nei0 =*/ ne20,
+                    /*.nei1 =*/ ne21,
+                    /*.nbi1 =*/ nb21,
+                    /*.ne00 =*/ ne00,
+                    /*.ne01 =*/ ne01,
+                    /*.ne02 =*/ ne02,
+                    /*.nb00 =*/ nb00,
+                    /*.nb01 =*/ nb01,
+                    /*.nb02 =*/ nb02,
+                    /*.ne10 =*/ ne10,
+                    /*.ne11 =*/ ne11,
+                    /*.ne12 =*/ ne12,
+                    /*.ne13 =*/ ne13,
+                    /*.nb10 =*/ nb10,
+                    /*.nb11 =*/ nb11,
+                    /*.nb12 =*/ nb12,
+                    /*.ne0  =*/ (int32_t) glu->ne[0],
+                    /*.ne1  =*/ (int32_t) glu->ne[1],
+                    /*.nb1  =*/ glu->nb[1],
+                    /*.nr0  =*/ nr0,
+                },
+                /*.swapped   =*/ swp,
+                /*.alpha     =*/ alpha,
+                /*.limit     =*/ limit,
+                /*.inv_alpha =*/ alpha != 0.0f ? 1.0f/alpha : 0.0f,
+                /*.inv_limit =*/ limit != 0.0f ? 1.0f/limit : 0.0f,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
+            ggml_metal_encoder_set_buffer  (enc, bid_glu,  3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2, 4);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+            const int64_t half_rows = ne01/2;
+            const int64_t ne123     = ne20*ne21;
+            ggml_metal_encoder_dispatch_threadgroups(enc, (half_rows + nr0*nsg - 1)/(nr0*nsg), 1, ne123, 32, nsg, 1);
+
+            return 2;
+        }
+
         // a few tokens: one threadgroup per distinct expert streams its rows once for all the tokens routed to it
         // experimental, opt-in with GGML_METAL_MV_ID_GRP=1: slower than per-pair on M1 Max so far (registers; random tokens share few experts)
         static const bool grp_enabled = getenv("GGML_METAL_MV_ID_GRP") && atoi(getenv("GGML_METAL_MV_ID_GRP")) != 0;

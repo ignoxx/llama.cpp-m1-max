@@ -657,6 +657,15 @@ typedef struct {
     int32_t  nr0;
 } ggml_metal_kargs_mul_mv_id;
 
+typedef struct {
+    ggml_metal_kargs_mul_mv_id base;
+    int32_t  swapped;
+    float    alpha;
+    float    limit;
+    float    inv_alpha;
+    float    inv_limit;
+} ggml_metal_kargs_mul_mv_id_situ;
+
 // NORM
 // RMS_NORM
 typedef struct {

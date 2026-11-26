@@ -3035,6 +3035,162 @@ kernel void kernel_mul_mv_iq4_nl_f32(
     kernel_mul_mv_iq4_nl_f32_impl<N_R0_IQ4_NL, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// Fused MUL_MAT_ID (IQ4_NL) + GLU (SITU) for MoE gate_up projections:
+// Each row group computes NR0_OUT gate rows [first_row..first_row+NR0_OUT-1] and their paired up rows
+// [+half_rows], loading src1 once per pair and applying SITU in registers before writing [half_rows, nei0, nei1].
+template<int NR0_OUT, short LK>
+kernel void kernel_mul_mv_id_situ_iq4_nl_f32_impl(
+        constant ggml_metal_kargs_mul_mv_id_situ & args_s,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const ggml_metal_kargs_mul_mv_id args = args_s.base;
+    const short NSG = FC_mul_mv_nsg;
+
+    const int i11 = tgpig.z % args.nei0; // slot
+    const int i12 = tgpig.z / args.nei0; // token
+
+    const int expert = ((device const int32_t *) (ids + i12*args.nbi1))[i11];
+
+    constexpr short RG = 16/LK;
+    const short rg = (tiisg/2)/LK;
+    const int half_rows = args.ne01 / 2;
+    const int first_row = ((tgpig.x*NSG + sgitg)*RG + rg)*NR0_OUT;
+
+    device float * dst_f32 = (device float *) dst + (uint64_t) i11*half_rows + (uint64_t) i12*args.ne1*half_rows;
+
+    if (expert < 0) {
+        if (tiisg % (2*LK) == 0) {
+            for (int row = 0; row < NR0_OUT && first_row + row < half_rows; ++row) {
+                dst_f32[first_row + row] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    threadgroup half * shmem_h = (threadgroup half *) shmem;
+    shmem_h[tiisg] = (half) kvalues_iq4nl_f[tiisg%16];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int row_base_g = min(first_row, half_rows - 1);
+    const int row_base_u = row_base_g + half_rows;
+
+    device const block_iq4_nl * xg = (device const block_iq4_nl *) (src0s + expert*args.nb02 + (uint64_t) row_base_g*args.nb01);
+    device const block_iq4_nl * xu = (device const block_iq4_nl *) (src0s + expert*args.nb02 + (uint64_t) row_base_u*args.nb01);
+    device const float        * y  = (device const float        *) (src1  + (i11%args.ne11)*args.nb11 + i12*args.nb12);
+
+    const int nb   = args.ne00/QK4_NL;
+    const int ns01 = args.nb01/args.nb00;
+
+    const short ix = (tiisg/2)%LK;
+    const short it = tiisg%2;
+
+    half4 yl[4];
+    float sum_g[NR0_OUT] = {0.f};
+    float sum_u[NR0_OUT] = {0.f};
+
+    device const float * yb = y + ix*QK4_NL + it*8;
+
+    uint32_t aux32[2];
+    thread const uint8_t * q8 = (thread const uint8_t *) aux32;
+
+    half4 qf1, qf2;
+
+    for (int ib = ix; ib < nb && ib < ns01; ib += LK) {
+        device const float4 * y4 = (device const float4 *) yb;
+        yl[0] = (half4) y4[0];
+        yl[1] = (half4) y4[4];
+        yl[2] = (half4) y4[1];
+        yl[3] = (half4) y4[5];
+
+        uint32_t wg0[NR0_OUT], wg1[NR0_OUT], wu0[NR0_OUT], wu1[NR0_OUT];
+        half     dg[NR0_OUT],  du[NR0_OUT];
+
+        FOR_UNROLL (short row = 0; row < NR0_OUT; row++) {
+            const int r_off = (min(first_row + row, half_rows - 1) - row_base_g)*ns01 + ib;
+            device const block_iq4_nl & xbg = xg[r_off];
+            device const uint16_t * q4g = (device const uint16_t *) (xbg.qs + 8*it);
+            wg0[row] = q4g[0] | (q4g[1] << 16);
+            wg1[row] = q4g[2] | (q4g[3] << 16);
+            dg[row]  = xbg.d;
+
+            device const block_iq4_nl & xbu = xu[r_off];
+            device const uint16_t * q4u = (device const uint16_t *) (xbu.qs + 8*it);
+            wu0[row] = q4u[0] | (q4u[1] << 16);
+            wu1[row] = q4u[2] | (q4u[3] << 16);
+            du[row]  = xbu.d;
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0_OUT; row++) {
+            half4 acc1 = {0.h}, acc2 = {0.h};
+            aux32[0] = wg0[row];
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
+            acc1 += yl[0] * qf1;
+            acc2 += yl[1] * qf2;
+
+            aux32[0] = wg1[row];
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
+            acc1 += yl[2] * qf1;
+            acc2 += yl[3] * qf2;
+            acc1 += acc2;
+            sum_g[row] += (float) dg[row] * ((float) acc1[0] + (float) acc1[1] + (float) acc1[2] + (float) acc1[3]);
+
+            acc1 = {0.h}; acc2 = {0.h};
+            aux32[0] = wu0[row];
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
+            acc1 += yl[0] * qf1;
+            acc2 += yl[1] * qf2;
+
+            aux32[0] = wu1[row];
+            aux32[1] = (aux32[0] >> 4) & 0x0f0f0f0f;
+            aux32[0] &= 0x0f0f0f0f;
+            qf1 = {shmem_h[q8[0]], shmem_h[q8[1]], shmem_h[q8[2]], shmem_h[q8[3]]};
+            qf2 = {shmem_h[q8[4]], shmem_h[q8[5]], shmem_h[q8[6]], shmem_h[q8[7]]};
+            acc1 += yl[2] * qf1;
+            acc2 += yl[3] * qf2;
+            acc1 += acc2;
+            sum_u[row] += (float) du[row] * ((float) acc1[0] + (float) acc1[1] + (float) acc1[2] + (float) acc1[3]);
+        }
+
+        yb += LK * QK4_NL;
+    }
+
+    FOR_UNROLL (short row = 0; row < NR0_OUT; ++row) {
+        float vg = sum_g[row];
+        float vu = sum_u[row];
+        for (short o = LK; o >= 1; o >>= 1) {
+            vg += simd_shuffle_xor(vg, o);
+            vu += simd_shuffle_xor(vu, o);
+        }
+        if (tiisg % (2*LK) == 0 && first_row + row < half_rows) {
+            const float x0  = args_s.swapped ? vu : vg;
+            const float x1  = args_s.swapped ? vg : vu;
+            const float sig = 1.0f / (1.0f + exp(-x0));
+            const float act = (args_s.alpha * precise::tanh(args_s.inv_alpha * x0)) * sig;
+            const float up  = args_s.limit > 0.0f ? args_s.limit * precise::tanh(args_s.inv_limit * x1) : x1;
+            dst_f32[first_row + row] = act * up;
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_situ_iq4_nl_f32_impl<N_R0_IQ4_NL_ID/2, N_LK_IQ4_NL_ID>) kernel_mul_mv_id_situ_t;
+
+template [[host_name("kernel_mul_mv_id_situ_iq4_nl_f32")]] kernel kernel_mul_mv_id_situ_t kernel_mul_mv_id_situ_iq4_nl_f32_impl<N_R0_IQ4_NL_ID/2, N_LK_IQ4_NL_ID>;
+
 // Expert mat-vec for a few tokens (speculative verify), grouped by expert: threadgroup z = e takes expert e, finds the
 // (token, slot) pairs routed to it (none: it exits) and streams its weight rows once for all of them (up to NT tokens),
 // instead of once per pair as kernel_mul_mv_id does. Same lane layout as kernel_mul_mv_iq4_nl_f32_impl (NR0 rows per row
