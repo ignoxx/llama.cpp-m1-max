@@ -894,6 +894,10 @@ void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int 
     [encoder->obj dispatchThreadgroups:MTLSizeMake(tg0, tg1, tg2) threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
 }
 
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id bid, int tptg0, int tptg1, int tptg2) {
+    [encoder->obj dispatchThreadgroupsWithIndirectBuffer:(__bridge id<MTLBuffer>) bid.metal indirectBufferOffset:bid.offs threadsPerThreadgroup:MTLSizeMake(tptg0, tptg1, tptg2)];
+}
+
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder) {
     [encoder->obj memoryBarrierWithScope:MTLBarrierScopeBuffers];
 }
@@ -921,6 +925,9 @@ struct ggml_metal_device {
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
+
+    // scratch buffer for GPU-compacted MoE indirect dispatch (16 slots x 8 KB)
+    ggml_metal_buffer_t moe_ind_buf;
 };
 
 //
@@ -2383,6 +2390,17 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     ggml_metal_device_rsets_add(dev, res->rset);
 
+    return res;
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_moe_ind_buf(ggml_metal_device_t dev, uint32_t slot) {
+    if (dev->moe_ind_buf == NULL) {
+        dev->moe_ind_buf = ggml_metal_buffer_init(dev, 256 * 8192, false);
+    }
+    struct ggml_metal_buffer_id res = {
+        /*.metal =*/ (__bridge void *) dev->moe_ind_buf->buffers[0].metal,
+        /*.offs  =*/ (size_t) (slot & 255) * 8192,
+    };
     return res;
 }
 

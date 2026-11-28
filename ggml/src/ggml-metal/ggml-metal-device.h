@@ -85,7 +85,8 @@ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_met
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx);
 
-void ggml_metal_encoder_dispatch_threadgroups(ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
+void ggml_metal_encoder_dispatch_threadgroups         (ggml_metal_encoder_t encoder, int tg0, int tg1, int tg2, int tptg0, int tptg1, int tptg2);
+void ggml_metal_encoder_dispatch_threadgroups_indirect(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id bid, int tptg0, int tptg1, int tptg2);
 
 void ggml_metal_encoder_memory_barrier(ggml_metal_encoder_t encoder);
 
@@ -158,7 +159,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id
 // kernel_mul_mv_id_grp_*: expert mat-vec grouped by expert for 2 to nt tokens (nt = 2, 4, 8)
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_situ(ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down_conv (ggml_metal_library_t lib, const struct ggml_tensor * op);
-struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grp(ggml_metal_library_t lib, const struct ggml_tensor * op, int nt);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grp (ggml_metal_library_t lib, const struct ggml_tensor * op, int nt);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_compact   (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind_situ(ggml_metal_library_t lib, const struct ggml_tensor * op, int nt);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind (ggml_metal_library_t lib, const struct ggml_tensor * op, int nt);
+struct ggml_metal_buffer_id            ggml_metal_device_get_moe_ind_buf             (ggml_metal_device_t dev, uint32_t slot);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_part       (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_argmax_final      (ggml_metal_library_t lib);

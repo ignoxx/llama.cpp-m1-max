@@ -677,6 +677,20 @@ typedef struct {
     int32_t  has_sto;
 } ggml_metal_kargs_moe_down_conv;
 
+typedef struct {
+    int32_t  nei0;
+    int32_t  nei1;
+    uint64_t nbi1;
+    int32_t  ne02;
+    int32_t  grid_x;
+} ggml_metal_kargs_moe_compact;
+
+typedef struct {
+    int32_t expert;
+    int32_t count;
+    int32_t pairs[8];
+} ggml_metal_moe_ind_entry;
+
 // NORM
 // RMS_NORM
 typedef struct {
