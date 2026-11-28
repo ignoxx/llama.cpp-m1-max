@@ -1124,6 +1124,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "GATE_MIX",
     "REL_BIAS_TABLE",
     "LM_HEAD_SCREEN",
+    "ATTN_OUT_CONV",
     "SSM_CONV_DYN",
     "SSM_CONV_SPLIT",
     "ANE_MM",
@@ -1131,7 +1132,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_PAIR",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1252,6 +1253,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "gate_mix(x)",
     "rel_bias_table(x)",
     "lm_head_screen(x)",
+    "attn_out_conv(x)",
     "ssm_conv_dyn(x)",
     "ssm_conv_split(x)",
     "ane_mm(x)",
@@ -1259,7 +1261,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_pair(x)",
 };
 
-static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
+static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5920,6 +5922,33 @@ struct ggml_tensor * ggml_lm_head_screen(
     result->src[0] = w_q8;
     result->src[1] = cur;
     result->src[2] = sign;
+    return result;
+}
+
+struct ggml_tensor * ggml_attn_out_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * wo,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * state_out,
+        struct ggml_tensor  * residual) {
+    GGML_ASSERT(wo->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32 && state_out->type == GGML_TYPE_F32);
+    GGML_ASSERT(wo->ne[0] == cur->ne[0] && wo->ne[0] == gate->ne[0] && wo->ne[0] % 32 == 0);
+    GGML_ASSERT(cur->ne[1] == 1 && gate->ne[1] == 1 && past->ne[2] == 1);
+    GGML_ASSERT(wo->ne[1] == c->ne[1] && past->ne[0] == c->ne[0] - 1 && past->ne[1] == c->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, wo->ne[1], 1);
+    result->op     = GGML_OP_ATTN_OUT_CONV;
+    result->src[0] = wo;
+    result->src[1] = cur;
+    result->src[2] = gate;
+    result->src[3] = past;
+    result->src[4] = c;
+    result->src[5] = state_out;
+    result->src[6] = residual;
     return result;
 }
 

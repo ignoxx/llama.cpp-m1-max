@@ -3035,6 +3035,98 @@ kernel void kernel_mul_mv_iq4_nl_f32(
     kernel_mul_mv_iq4_nl_f32_impl<N_R0_IQ4_NL, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+// Fused Q8_0 mat-vec (exact 4-lanes/block, NR0=4, NSG=2 layout) + 1-tok causal attn_post_conv + residual + state store
+kernel void kernel_attn_out_conv_q8_0(
+        constant ggml_metal_kargs_attn_out_conv & args,
+        device const char * wo,
+        device const char * cur,
+        device const char * gate,
+        device const char * past,
+        device const char * c,
+        device       char * sto,
+        device const char * res,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]]) {
+    constexpr short NSG = 2;
+    constexpr short NR0 = 4;
+    constexpr short NW  = N_SIMDWIDTH;
+    constexpr short NQ  = 8;
+
+    const int nb = args.ne00 / QK8_0;
+    const int r0 = (int) tgpig.x * NR0;
+    if (r0 >= args.ne01) {
+        return;
+    }
+
+    device const float * y = (device const float *) cur;
+    device const block_q8_0 * ax[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(r0 + (int) row, args.ne01 - 1);
+        ax[row] = (device const block_q8_0 *) (wo + (uint64_t)rr * args.nb01);
+    }
+
+    float sumf[NR0] = { 0.f };
+
+    const short ix = tiisg / (NW / NQ);
+    const short il = tiisg % (NW / NQ);
+    const int ib0  = sgitg * NQ + ix;
+
+    float yl[NQ];
+    device const float * yb = y + ib0 * QK8_0 + il * NQ;
+
+    for (int ib = ib0; ib < nb; ib += NSG * NQ) {
+        FOR_UNROLL (short i = 0; i < NQ; ++i) {
+            yl[i] = yb[i];
+        }
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            device const int8_t * qs = ax[row][ib].qs + il * NQ;
+            float sumq = 0.f;
+            FOR_UNROLL (short i = 0; i < NQ; ++i) {
+                sumq += qs[i] * yl[i];
+            }
+            sumf[row] += sumq * float(ax[row][ib].d);
+        }
+        yb += NSG * NQ * QK8_0;
+    }
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        sumf[row] = simd_sum(sumf[row]);
+    }
+    if (tiisg == 0) {
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            shmem[sgitg * NR0 + row] = sumf[row];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0 && tiisg < NR0) {
+        const int r = r0 + (int) tiisg;
+        if (r < args.ne01) {
+            const float x = shmem[tiisg] + shmem[NR0 + tiisg];
+            const int n = args.n_conv;
+            device const float * p  = (device const float *) (past + (uint64_t)r * args.nb_p1);
+            device const float * cw = (device const float *) (c    + (uint64_t)r * args.nb_c1);
+            float out_y = 0.0f;
+            for (int k = 0; k < n - 1; ++k) {
+                out_y += p[k] * cw[k];
+            }
+            out_y += x * cw[n - 1];
+            if (args.has_res) {
+                out_y += ((device const float *) res)[r];
+            }
+            device float * st = (device float *) sto + (uint64_t)r * (n - 1);
+            for (int k = 0; k < n - 2; ++k) {
+                st[k] = p[k + 1];
+            }
+            st[n - 2] = x;
+            ((device float *) dst)[r] = out_y;
+        }
+    }
+}
+
 // Fused MUL_MAT_ID (IQ4_NL) + GLU (SITU) for MoE gate_up projections:
 // Each row group computes NR0_OUT gate rows [first_row..first_row+NR0_OUT-1] and their paired up rows
 // [+half_rows], loading src1 once per pair and applying SITU in registers before writing [half_rows, nei0, nei1].

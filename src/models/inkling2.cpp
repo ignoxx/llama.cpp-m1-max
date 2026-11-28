@@ -853,15 +853,32 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, proj[1]));
         // the first layer of each block starts a new residual stream, the other layers add it here
         const bool block_start = ip % hparams.attn_res_block_size == 0;
-        {
-            ggml_tensor * const ow[1] = { layer.wo };
-            const int oin[1] = { 0 };
-            ggml_tensor * o;
-            ane_proj(&cur, 1, ow, oin, 1, &o);
-            cur = o;
+        const bool fuse_attn_out_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+                layer.wo->type == GGML_TYPE_Q8_0 && layer.wo->ne[0] % 32 == 0 &&
+                (!loras || loras->empty()) && folded_map.count(layer.attn_post_conv) &&
+                !getenv("LLAMA_CONV_STEP_DISABLE") && !getenv("LLAMA_ATTN_OUT_CONV_DISABLE");
+        if (fuse_attn_out_conv) {
+            const int64_t n_conv = hparams.n_shortconv_l_cache;
+            const int64_t offset = 2*n_embd_k_gqa;
+            ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_embd, 1, history->nb[1], history->nb[2], offset*history->nb[1]);
+            const size_t row_size = state->nb[1];
+            ggml_tensor * cell = ggml_view_2d(ctx0, state, (n_conv - 1)*n_embd, 1, row_size,
+                    recr->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
+            cur = ggml_attn_out_conv(ctx0, layer.wo, ggml_reshape_2d(ctx0, cur, layer.wo->ne[0], 1),
+                    ggml_reshape_2d(ctx0, proj[1], layer.wo->ne[0], 1),
+                    past, folded_map.at(layer.attn_post_conv), cell, block_start ? nullptr : inpSA);
+            ggml_build_forward_expand(gf, cur);
+        } else {
+            {
+                ggml_tensor * const ow[1] = { layer.wo };
+                const int oin[1] = { 0 };
+                ggml_tensor * o;
+                ane_proj(&cur, 1, ow, oin, 1, &o);
+                cur = o;
+            }
+            cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, false,
+                    block_start ? nullptr : inpSA);
         }
-        cur = convolve(cur, layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa, false,
-                block_start ? nullptr : inpSA);
         cb(cur, "attn_out", il);
     }
 

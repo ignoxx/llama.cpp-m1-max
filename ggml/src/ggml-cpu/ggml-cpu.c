@@ -1914,8 +1914,9 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
                 ggml_compute_forward_rel_bias_table(params, tensor);
             } break;
         case GGML_OP_LM_HEAD_SCREEN:
+        case GGML_OP_ATTN_OUT_CONV:
             {
-                GGML_ABORT("GGML_OP_LM_HEAD_SCREEN is Metal-only");
+                GGML_ABORT("Metal-only Inkling2 fused op");
             } break;
         case GGML_OP_SSM_CONV_DYN:
             {
@@ -2441,6 +2442,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_RMS_NORM_PAIR:
         case GGML_OP_REL_BIAS_TABLE:
         case GGML_OP_LM_HEAD_SCREEN:
+        case GGML_OP_ATTN_OUT_CONV:
         case GGML_OP_SSM_CONV_DYN:
         case GGML_OP_SSM_CONV_SPLIT:
         case GGML_OP_ANE_MM:

@@ -1057,8 +1057,8 @@ kernel void kernel_gate_mix_norm_f32(
     }
 }
 
-// Two-stage 1-bit screened Q8_0 lm_head with 4-bit half LUT:
-// Stage 1: 256 TGs screen all n_vocab rows with 1-bit sign + row norm (~58 MB) via 16-entry 4-bit LUTs.
+// Two-stage 1-bit screened Q8_0 lm_head with 3-bit bit-plane XNOR+popcount:
+// Stage 1: 256 TGs screen all n_vocab rows with 1-bit sign + row norm (~58.7 MB) using 100% broadcast bit-planes.
 // Stage 2: Each simdgroup (256 * 8 * 3 = 6,144 candidates) computes exact Q8_0 dot product for its top-3 rows.
 kernel void kernel_lm_head_screen_q8_0(
         constant ggml_metal_kargs_lm_head_screen & args,
@@ -1066,7 +1066,7 @@ kernel void kernel_lm_head_screen_q8_0(
         device const char * cur,
         device const char * sign,
         device       char * dst,
-        threadgroup half * lut [[threadgroup(0)]],
+        threadgroup uint32_t * smem_u32 [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort  tiitg[[thread_index_in_threadgroup]],
         ushort  sgitg[[simdgroup_index_in_threadgroup]],
@@ -1079,21 +1079,65 @@ kernel void kernel_lm_head_screen_q8_0(
     const int nb  = ne0 >> 5; // ne0 / 32
     const int ntg = ntg3.x;
 
-    device const float4 * h4 = (device const float4 *) (cur + (uint64_t)tok * args.nb11);
+    device const float  * h  = (device const float  *) (cur + (uint64_t)tok * args.nb11);
+    device const float4 * h4 = (device const float4 *) h;
 
-    // Precompute 16-entry half LUT for each 4-element chunk of h (576 chunks * 16 = 9,216 halfs = 18 KB)
-    for (int c = tiitg; c < n4; c += ntg) {
-        const float4 hv = h4[c];
-        const int base = c * 16;
-        for (int nib = 0; nib < 16; ++nib) {
-            const float s0 = (nib & 1) ? hv.x : -hv.x;
-            const float s1 = (nib & 2) ? hv.y : -hv.y;
-            const float s2 = (nib & 4) ? hv.z : -hv.z;
-            const float s3 = (nib & 8) ? hv.w : -hv.w;
-            lut[base + nib] = half(s0 + s1 + s2 + s3);
-        }
+    threadgroup uint32_t * h_sgn = smem_u32;
+    threadgroup uint32_t * h_b0  = smem_u32 + nb;
+    threadgroup uint32_t * h_b1  = smem_u32 + 2 * nb;
+    threadgroup uint32_t * h_b2  = smem_u32 + 3 * nb;
+    threadgroup uint32_t * h_b3  = smem_u32 + 4 * nb;
+    threadgroup float    * rbuf  = (threadgroup float *) (smem_u32 + 5 * nb);
+
+    // Compute RMS(h) across ne0 so 1-2 outlier channels clamp cleanly instead of crushing all other channels
+    float lss = 0.0f;
+    for (int i = tiitg; i < n4; i += ntg) {
+        const float4 v = h4[i];
+        lss += dot(v, v);
+    }
+    lss = simd_sum(lss);
+    if (tiisg == 0) {
+        rbuf[sgitg] = lss;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = 0.0f;
+    for (int s = 0; s < 8; ++s) {
+        ss += rbuf[s];
+    }
+    const float rms = sqrt(ss / float(ne0) + 1e-12f);
+    const float inv_scale = 15.0f / (4.0f * rms);
+
+    // Pack 5 uniform bit-planes (sign, b0..b3) for each 32-element block of h
+    uint local_mag_sum = 0;
+    for (int b = tiitg; b < nb; b += ntg) {
+        uint32_t ms = 0, m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+        const int base = b * 32;
+        for (int k = 0; k < 32; ++k) {
+            const float v = h[base + k];
+            const uint32_t bit = 1u << k;
+            if (v >= 0.0f) ms |= bit;
+            const int q = min(15, (int) rint(fabs(v) * inv_scale));
+            if (q & 1) m0 |= bit;
+            if (q & 2) m1 |= bit;
+            if (q & 4) m2 |= bit;
+            if (q & 8) m3 |= bit;
+            local_mag_sum += (uint) q;
+        }
+        h_sgn[b] = ms;
+        h_b0[b]  = m0;
+        h_b1[b]  = m1;
+        h_b2[b]  = m2;
+        h_b3[b]  = m3;
+    }
+    local_mag_sum = simd_sum(local_mag_sum);
+    if (tiisg == 0) {
+        ((threadgroup uint32_t *) rbuf)[sgitg] = local_mag_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int h_mag_sum = 0;
+    for (int s = 0; s < 8; ++s) {
+        h_mag_sum += (int) ((threadgroup uint32_t *) rbuf)[s];
+    }
 
     const int n_tiles = (args.n_vocab + 31) / 32;
     const int tiles_per_tg = (n_tiles + 255) / 256;
@@ -1106,25 +1150,21 @@ kernel void kernel_lm_head_screen_q8_0(
     float best1_s = -INFINITY; int best1_r = -1;
     float best2_s = -INFINITY; int best2_r = -1;
 
-    // Coalesced 32-row AoSoA tiles: each simdgroup processes full tiles, all 32 lanes read contiguous 128B words
+    // Coalesced 32-row AoSoA tiles: 1 XNOR + 4 popcounts per 32 weights, 100% uniform bit-plane broadcast
     for (int t = t0 + (int) sgitg; t < t1; t += 8) {
         const int r = t * 32 + (int) tiisg;
         if (r < args.n_vocab) {
             dst_tok[r] = -1e9f;
             device const uint32_t * tile_base = (device const uint32_t *) (sign + (uint64_t)t * args.nb21);
-            float acc = 0.0f;
+            uint acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
             for (int b = 0; b < nb; ++b) {
-                const uint32_t m = tile_base[b * 32 + tiisg];
-                const int lb = b * 128; // 8 chunks * 16 entries
-                acc += float(lut[lb +   0 + ( m        & 15u)])
-                     + float(lut[lb +  16 + ((m >>  4) & 15u)])
-                     + float(lut[lb +  32 + ((m >>  8) & 15u)])
-                     + float(lut[lb +  48 + ((m >> 12) & 15u)])
-                     + float(lut[lb +  64 + ((m >> 16) & 15u)])
-                     + float(lut[lb +  80 + ((m >> 20) & 15u)])
-                     + float(lut[lb +  96 + ((m >> 24) & 15u)])
-                     + float(lut[lb + 112 + ( m >> 28       )]);
+                const uint32_t x = ~(tile_base[b * 32 + tiisg] ^ h_sgn[b]);
+                acc0 += popcount(x & h_b0[b]);
+                acc1 += popcount(x & h_b1[b]);
+                acc2 += popcount(x & h_b2[b]);
+                acc3 += popcount(x & h_b3[b]);
             }
+            const float acc = float(2 * int(acc0 + (acc1 << 1) + (acc2 << 2) + (acc3 << 3)) - h_mag_sum);
             const float rnorm = as_type<float>(tile_base[nb * 32 + tiisg]);
             const float score = acc * rnorm;
             if (score > best0_s) {
@@ -1141,6 +1181,9 @@ kernel void kernel_lm_head_screen_q8_0(
     }
 
     // Stage 2: pick top-3 rows per simdgroup (256 * 8 * 3 = 6,144 exact Q8_0 rows)
+    // Coalesced 4-lanes/block Q8_0 dot product (8 blocks/iter, 0 idle lanes for nb=72)
+    const int ix = (int) tiisg / 4; // 0..7
+    const int il = (int) tiisg % 4; // 0..3
     for (int pass = 0; pass < 3; ++pass) {
         float win_s = best0_s;
         int   win_r = best0_r;
@@ -1163,17 +1206,14 @@ kernel void kernel_lm_head_screen_q8_0(
         if (win_r >= 0) {
             device const char * brow = w_q8 + (uint64_t)win_r * args.nb01;
             float sum = 0.0f;
-            for (int b = tiisg; b < nb; b += 32) {
+            for (int b = ix; b < nb; b += 8) {
                 device const char * blk = brow + (uint64_t)b * 34;
                 const float d = float(*(device const half *) blk);
-                device const char * qs = blk + 2;
-                const int base4 = b * 8;
-                float bsum = 0.0f;
-                for (int k = 0; k < 8; ++k) {
-                    const float4 qv = float4(qs[k*4 + 0], qs[k*4 + 1], qs[k*4 + 2], qs[k*4 + 3]);
-                    bsum += dot(qv, h4[base4 + k]);
-                }
-                sum += d * bsum;
+                device const char * qs = blk + 2 + il * 8;
+                const int base4 = b * 8 + il * 2;
+                const float4 q0 = float4(qs[0], qs[1], qs[2], qs[3]);
+                const float4 q1 = float4(qs[4], qs[5], qs[6], qs[7]);
+                sum += d * (dot(q0, h4[base4 + 0]) + dot(q1, h4[base4 + 1]));
             }
             sum = simd_sum(sum);
             if (tiisg == 0) {

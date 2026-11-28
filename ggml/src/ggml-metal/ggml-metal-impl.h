@@ -1070,6 +1070,16 @@ typedef struct {
 } ggml_metal_kargs_gate_mix;
 
 typedef struct {
+    int32_t  ne00;    // wo->ne[0] (3072, multiple of 32)
+    int32_t  ne01;    // wo->ne[1] (2304)
+    int32_t  n_conv;  // c->ne[0] (4)
+    int32_t  has_res; // residual != nullptr
+    uint64_t nb01;    // wo row stride
+    uint64_t nb_p1;   // past channel stride
+    uint64_t nb_c1;   // conv weight channel stride
+} ggml_metal_kargs_attn_out_conv;
+
+typedef struct {
     int32_t  ne0;     // hidden dim (multiple of 32)
     int32_t  n_vocab; // unpadded vocab rows
     uint64_t nb01;    // w_q8 row stride

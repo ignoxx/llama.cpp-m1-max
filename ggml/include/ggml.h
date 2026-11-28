@@ -440,6 +440,7 @@ extern "C" {
         GGML_OP_GATE_MIX,
         GGML_OP_REL_BIAS_TABLE,
         GGML_OP_LM_HEAD_SCREEN,
+        GGML_OP_ATTN_OUT_CONV,
         GGML_OP_SSM_CONV_DYN,
         GGML_OP_SSM_CONV_SPLIT,
         GGML_OP_ANE_MM,
@@ -2455,6 +2456,17 @@ extern "C" {
             struct ggml_tensor  * cur,
             struct ggml_tensor  * sign,
             int64_t               n_vocab);
+
+    // fused (cur * sigmoid(gate)) @ wo^T (Q8_0) + 1-tok causal conv + optional residual + conv state store
+    GGML_API struct ggml_tensor * ggml_attn_out_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * wo,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * state_out,
+            struct ggml_tensor  * residual);
 
     // [rms_norm(cur[:, t, i % cur->ne[2]]); rms_norm(msg[:, t, i])] -> [2*ne0, ne1, ne2]
     GGML_API struct ggml_tensor * ggml_rms_norm_pair(
