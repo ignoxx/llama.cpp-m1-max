@@ -980,7 +980,7 @@ static bool ggml_metal_fusion_check_mul_mat_id_situ(
     const ggml_tensor * ids  = mm->src[2];
 
     if (!src0 || !src1 || !ids ||
-        (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_Q8_0) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        (src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_0) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         mm->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
         return false;
     }
@@ -1065,7 +1065,7 @@ static bool ggml_metal_fusion_check_moe_down_conv(
         return false;
     }
 
-    if ((src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_Q8_0) ||
+    if ((src0->type != GGML_TYPE_IQ4_NL && src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_Q4_0) ||
         src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         mm->type != GGML_TYPE_F32 || conv->type != GGML_TYPE_F32 ||
         moe_w->type != GGML_TYPE_F32) {

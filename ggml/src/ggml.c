@@ -5934,7 +5934,7 @@ struct ggml_tensor * ggml_attn_out_conv(
         struct ggml_tensor  * c,
         struct ggml_tensor  * state_out,
         struct ggml_tensor  * residual) {
-    GGML_ASSERT((wo->type == GGML_TYPE_Q8_0 || wo->type == GGML_TYPE_IQ4_NL) && cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT((wo->type == GGML_TYPE_Q8_0 || wo->type == GGML_TYPE_IQ4_NL || wo->type == GGML_TYPE_Q4_0) && cur->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
     GGML_ASSERT(past->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32 && state_out->type == GGML_TYPE_F32);
     GGML_ASSERT(wo->ne[0] == cur->ne[0] && wo->ne[0] == gate->ne[0] && wo->ne[0] % 32 == 0);
     GGML_ASSERT(cur->ne[1] == 1 && gate->ne[1] == 1 && past->ne[2] == 1);
