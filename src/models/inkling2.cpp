@@ -921,7 +921,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         // the first layer of each block starts a new residual stream, the other layers add it here
         const bool block_start = ip % hparams.attn_res_block_size == 0;
         const bool fuse_attn_out_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
-                layer.wo->type == GGML_TYPE_Q8_0 && layer.wo->ne[0] % 32 == 0 &&
+                (layer.wo->type == GGML_TYPE_Q8_0 || layer.wo->type == GGML_TYPE_IQ4_NL) && layer.wo->ne[0] % 32 == 0 &&
                 (!loras || loras->empty()) && folded_map.count(layer.attn_post_conv) &&
                 !getenv("LLAMA_CONV_STEP_DISABLE") && !getenv("LLAMA_ATTN_OUT_CONV_DISABLE");
         if (fuse_attn_out_conv) {

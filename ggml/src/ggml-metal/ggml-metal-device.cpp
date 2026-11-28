@@ -656,8 +656,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_screen(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_attn_out_conv(ggml_metal_library_t lib) {
-    const char * name = "kernel_attn_out_conv_q8_0";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_attn_out_conv(ggml_metal_library_t lib, ggml_type type) {
+    GGML_ASSERT(type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL);
+    const char * name = type == GGML_TYPE_IQ4_NL ? "kernel_attn_out_conv_iq4_nl" : "kernel_attn_out_conv_q8_0";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {

@@ -2203,11 +2203,13 @@ int ggml_metal_op_attn_out_conv(ggml_metal_op_t ctx, int idx) {
         /*.nb_c1   =*/ c->nb[1],
     };
 
-    auto pipeline = ggml_metal_library_get_pipeline_attn_out_conv(lib);
+    auto pipeline = ggml_metal_library_get_pipeline_attn_out_conv(lib, wo->type);
 
     const int nth  = 64; // NSG = 2, NR0 = 4
     const int n_tg = ((int) wo->ne[1] + 3) / 4;
-    const size_t smem = GGML_PAD(8 * sizeof(float), 16);
+    const size_t smem = wo->type == GGML_TYPE_IQ4_NL
+        ? GGML_PAD(32 * sizeof(uint16_t) + 8 * sizeof(float), 16)
+        : GGML_PAD(8 * sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
     ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
