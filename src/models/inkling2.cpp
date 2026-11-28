@@ -621,7 +621,7 @@ void llama_model_inkling2::graph::prebuild_histories() {
 
     const int64_t i0 = n_rs - recr->s_copy->ne[0];
     const bool zero_copy_hist = n_tokens == 1 && n_seqs == 1 && n_rs == 1 && rs_zero < 0 &&
-            cparams.n_rs_seq == 0 && kv_state->s_copy(0) == (int32_t) rs_head && !getenv("LLAMA_HIST_COPY_FORCE");
+            kv_state->s_copy(0) == (int32_t) rs_head && !getenv("LLAMA_HIST_COPY_FORCE");
     std::vector<ggml_tensor *> extras;
     extras.reserve(n_layers);
     for (int il = 0; il < n_layers; ++il) {
@@ -1128,7 +1128,7 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 
     // lm_head
     const auto & m_ink = static_cast<const llama_model_inkling2 &>(model);
-    const bool use_screen = m_ink.lm_head_sign && cur->ne[1] >= 1 && cur->ne[1] <= 8 &&
+    const bool use_screen = m_ink.lm_head_sign && cur->ne[1] >= 1 && cur->ne[1] <= 2 &&
             !cparams.embeddings && (!loras || loras->empty()) &&
             (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
             !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
