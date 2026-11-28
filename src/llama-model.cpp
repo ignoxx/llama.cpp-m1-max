@@ -2388,6 +2388,76 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
     return dst;
 }
 
+ggml_tensor * llama_model::build_lm_head_sign_q8_0(const ggml_tensor * output_w, int64_t n_vocab_unpadded) {
+    if (!output_w || !output_w->buffer || output_w->type != GGML_TYPE_Q8_0 || output_w->ne[0] % 32 != 0 ||
+            n_vocab_unpadded <= 0 || n_vocab_unpadded > output_w->ne[1]) {
+        return nullptr;
+    }
+
+    const int64_t ne0     = output_w->ne[0];
+    const int64_t nb      = ne0 / 32;
+    const int64_t n_tiles = (n_vocab_unpadded + 31) / 32;
+    const size_t  row_bytes = output_w->nb[1]; // nb * 34
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+
+    // 32-row AoSoA tile layout: [32 * (nb + 1), n_tiles] so all 32 simdgroup lanes coalesce 128-byte loads
+    ggml_tensor * dst = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 32 * (nb + 1), n_tiles);
+    ggml_set_name(dst, "output.sign1b");
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output_w->buffer);
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<uint8_t> raw((size_t) n_vocab_unpadded * row_bytes);
+    ggml_backend_tensor_get(output_w, raw.data(), 0, raw.size());
+
+    std::vector<uint32_t> packed((size_t) n_tiles * (size_t) (nb + 1) * 32, 0u);
+    for (int64_t r = 0; r < n_vocab_unpadded; ++r) {
+        const int64_t tile = r / 32;
+        const int64_t lane = r % 32;
+        const uint8_t * brow = raw.data() + (size_t) r * row_bytes;
+        uint32_t * tile_base = packed.data() + (size_t) tile * (size_t) (nb + 1) * 32;
+        double norm2 = 0.0;
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t * blk = brow + (size_t) b * 34;
+            ggml_fp16_t dh;
+            memcpy(&dh, blk, sizeof(dh));
+            const float d = ggml_fp16_to_fp32(dh);
+            const int8_t * qs = (const int8_t *) (blk + 2);
+            uint32_t mask = 0;
+            int32_t sum_sq = 0;
+            for (int j = 0; j < 32; ++j) {
+                const int8_t q = qs[j];
+                if (q >= 0) {
+                    mask |= (1u << j);
+                }
+                sum_sq += (int32_t) q * (int32_t) q;
+            }
+            tile_base[(size_t) b * 32 + lane] = mask;
+            norm2 += (double) d * (double) d * (double) sum_sq;
+        }
+        const float rnorm = sqrtf((float) norm2);
+        memcpy(&tile_base[(size_t) nb * 32 + lane], &rnorm, sizeof(float));
+    }
+
+    ggml_backend_tensor_set(dst, packed.data(), 0, ggml_nbytes(dst));
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    return dst;
+}
+
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;

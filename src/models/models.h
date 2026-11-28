@@ -2546,6 +2546,7 @@ struct llama_model_inkling2 : public llama_model_base {
 
     // {wq, wqkv_gate, attn_rel, attn_sink_proj} stacked along ne[1] (all share inputs[0]), keyed by physical layer
     std::unordered_map<int, ggml_tensor *> attn_qgrs;
+    ggml_tensor * lm_head_sign = nullptr;
 
     void post_load_data() override;
 

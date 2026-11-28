@@ -1913,6 +1913,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_rel_bias_table(params, tensor);
             } break;
+        case GGML_OP_LM_HEAD_SCREEN:
+            {
+                GGML_ABORT("GGML_OP_LM_HEAD_SCREEN is Metal-only");
+            } break;
         case GGML_OP_SSM_CONV_DYN:
             {
                 ggml_compute_forward_ssm_conv_dyn(params, tensor);
@@ -2436,6 +2440,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_GATE_MIX:
         case GGML_OP_RMS_NORM_PAIR:
         case GGML_OP_REL_BIAS_TABLE:
+        case GGML_OP_LM_HEAD_SCREEN:
         case GGML_OP_SSM_CONV_DYN:
         case GGML_OP_SSM_CONV_SPLIT:
         case GGML_OP_ANE_MM:

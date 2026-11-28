@@ -1123,6 +1123,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SSM_CONV_STEP",
     "GATE_MIX",
     "REL_BIAS_TABLE",
+    "LM_HEAD_SCREEN",
     "SSM_CONV_DYN",
     "SSM_CONV_SPLIT",
     "ANE_MM",
@@ -1130,7 +1131,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_PAIR",
 };
 
-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1250,6 +1251,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ssm_conv_step(x)",
     "gate_mix(x)",
     "rel_bias_table(x)",
+    "lm_head_screen(x)",
     "ssm_conv_dyn(x)",
     "ssm_conv_split(x)",
     "ane_mm(x)",
@@ -1257,7 +1259,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_pair(x)",
 };
 
-static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
+static_assert(GGML_OP_COUNT == 111, "GGML_OP_COUNT != 111");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5900,6 +5902,24 @@ struct ggml_tensor * ggml_gate_mix_norm_mm(
     result->src[3] = gate;
     result->src[4] = norm_w;
 
+    return result;
+}
+
+struct ggml_tensor * ggml_lm_head_screen(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * w_q8,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * sign,
+        int64_t               n_vocab) {
+    GGML_ASSERT(w_q8->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 && sign->type == GGML_TYPE_I32);
+    GGML_ASSERT(w_q8->ne[0] == cur->ne[0] && w_q8->ne[0] % 32 == 0);
+    GGML_ASSERT(sign->ne[0] == 32*(w_q8->ne[0]/32 + 1) && n_vocab > 0 && n_vocab <= w_q8->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_vocab, cur->ne[1]);
+    result->op     = GGML_OP_LM_HEAD_SCREEN;
+    result->src[0] = w_q8;
+    result->src[1] = cur;
+    result->src[2] = sign;
     return result;
 }
 

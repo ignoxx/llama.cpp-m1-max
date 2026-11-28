@@ -1070,6 +1070,15 @@ typedef struct {
 } ggml_metal_kargs_gate_mix;
 
 typedef struct {
+    int32_t  ne0;     // hidden dim (multiple of 32)
+    int32_t  n_vocab; // unpadded vocab rows
+    uint64_t nb01;    // w_q8 row stride
+    uint64_t nb11;    // cur token stride
+    uint64_t nb21;    // sign row stride
+    uint64_t nb1;     // dst token stride
+} ggml_metal_kargs_lm_head_screen;
+
+typedef struct {
     int32_t  ne0;
     int32_t  nc2;    // cur->ne[2] (1 or ne2)
     float    eps;

@@ -85,6 +85,7 @@ int ggml_metal_op_ssm_conv_step     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gate_mix          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rms_norm_pair     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rel_bias_table    (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_lm_head_screen    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv_dyn      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_conv_split    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_ssm_scan          (ggml_metal_op_t ctx, int idx);

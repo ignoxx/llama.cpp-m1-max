@@ -439,6 +439,7 @@ extern "C" {
         GGML_OP_SSM_CONV_STEP,
         GGML_OP_GATE_MIX,
         GGML_OP_REL_BIAS_TABLE,
+        GGML_OP_LM_HEAD_SCREEN,
         GGML_OP_SSM_CONV_DYN,
         GGML_OP_SSM_CONV_SPLIT,
         GGML_OP_ANE_MM,
@@ -2446,6 +2447,14 @@ extern "C" {
             struct ggml_tensor  * gate,
             struct ggml_tensor  * norm_w,
             float                 norm_eps);
+
+    // two-stage 1-bit screened Q8_0 lm_head: w_q8 [ne0, n_vocab_pad], cur [ne0, n_tok], sign [32*(ne0/32+1), n_tiles] -> [n_vocab, n_tok]
+    GGML_API struct ggml_tensor * ggml_lm_head_screen(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * w_q8,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * sign,
+            int64_t               n_vocab);
 
     // [rms_norm(cur[:, t, i % cur->ne[2]]); rms_norm(msg[:, t, i])] -> [2*ne0, ne1, ne2]
     GGML_API struct ggml_tensor * ggml_rms_norm_pair(

@@ -1057,6 +1057,132 @@ kernel void kernel_gate_mix_norm_f32(
     }
 }
 
+// Two-stage 1-bit screened Q8_0 lm_head with 4-bit half LUT:
+// Stage 1: 256 TGs screen all n_vocab rows with 1-bit sign + row norm (~58 MB) via 16-entry 4-bit LUTs.
+// Stage 2: Each simdgroup (256 * 8 * 3 = 6,144 candidates) computes exact Q8_0 dot product for its top-3 rows.
+kernel void kernel_lm_head_screen_q8_0(
+        constant ggml_metal_kargs_lm_head_screen & args,
+        device const char * w_q8,
+        device const char * cur,
+        device const char * sign,
+        device       char * dst,
+        threadgroup half * lut [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]]) {
+    const int g   = (int) tgpig.x;
+    const int tok = (int) tgpig.y;
+    const int ne0 = args.ne0;
+    const int n4  = ne0 >> 2;
+    const int nb  = ne0 >> 5; // ne0 / 32
+    const int ntg = ntg3.x;
+
+    device const float4 * h4 = (device const float4 *) (cur + (uint64_t)tok * args.nb11);
+
+    // Precompute 16-entry half LUT for each 4-element chunk of h (576 chunks * 16 = 9,216 halfs = 18 KB)
+    for (int c = tiitg; c < n4; c += ntg) {
+        const float4 hv = h4[c];
+        const int base = c * 16;
+        for (int nib = 0; nib < 16; ++nib) {
+            const float s0 = (nib & 1) ? hv.x : -hv.x;
+            const float s1 = (nib & 2) ? hv.y : -hv.y;
+            const float s2 = (nib & 4) ? hv.z : -hv.z;
+            const float s3 = (nib & 8) ? hv.w : -hv.w;
+            lut[base + nib] = half(s0 + s1 + s2 + s3);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int n_tiles = (args.n_vocab + 31) / 32;
+    const int tiles_per_tg = (n_tiles + 255) / 256;
+    const int t0 = g * tiles_per_tg;
+    const int t1 = min(t0 + tiles_per_tg, n_tiles);
+
+    device float * dst_tok = (device float *) (dst + (uint64_t)tok * args.nb1);
+
+    float best0_s = -INFINITY; int best0_r = -1;
+    float best1_s = -INFINITY; int best1_r = -1;
+    float best2_s = -INFINITY; int best2_r = -1;
+
+    // Coalesced 32-row AoSoA tiles: each simdgroup processes full tiles, all 32 lanes read contiguous 128B words
+    for (int t = t0 + (int) sgitg; t < t1; t += 8) {
+        const int r = t * 32 + (int) tiisg;
+        if (r < args.n_vocab) {
+            dst_tok[r] = -1e9f;
+            device const uint32_t * tile_base = (device const uint32_t *) (sign + (uint64_t)t * args.nb21);
+            float acc = 0.0f;
+            for (int b = 0; b < nb; ++b) {
+                const uint32_t m = tile_base[b * 32 + tiisg];
+                const int lb = b * 128; // 8 chunks * 16 entries
+                acc += float(lut[lb +   0 + ( m        & 15u)])
+                     + float(lut[lb +  16 + ((m >>  4) & 15u)])
+                     + float(lut[lb +  32 + ((m >>  8) & 15u)])
+                     + float(lut[lb +  48 + ((m >> 12) & 15u)])
+                     + float(lut[lb +  64 + ((m >> 16) & 15u)])
+                     + float(lut[lb +  80 + ((m >> 20) & 15u)])
+                     + float(lut[lb +  96 + ((m >> 24) & 15u)])
+                     + float(lut[lb + 112 + ( m >> 28       )]);
+            }
+            const float rnorm = as_type<float>(tile_base[nb * 32 + tiisg]);
+            const float score = acc * rnorm;
+            if (score > best0_s) {
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = best0_s; best1_r = best0_r;
+                best0_s = score;   best0_r = r;
+            } else if (score > best1_s) {
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = score;   best1_r = r;
+            } else if (score > best2_s) {
+                best2_s = score;   best2_r = r;
+            }
+        }
+    }
+
+    // Stage 2: pick top-3 rows per simdgroup (256 * 8 * 3 = 6,144 exact Q8_0 rows)
+    for (int pass = 0; pass < 3; ++pass) {
+        float win_s = best0_s;
+        int   win_r = best0_r;
+        int   win_l = (int) tiisg;
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float os = simd_shuffle_xor(win_s, mask);
+            const int   orow = simd_shuffle_xor(win_r, mask);
+            const int   ol = simd_shuffle_xor(win_l, mask);
+            if (os > win_s || (os == win_s && orow > win_r)) {
+                win_s = os;
+                win_r = orow;
+                win_l = ol;
+            }
+        }
+        if ((int) tiisg == win_l) {
+            best0_s = best1_s; best0_r = best1_r;
+            best1_s = best2_s; best1_r = best2_r;
+            best2_s = -INFINITY; best2_r = -1;
+        }
+        if (win_r >= 0) {
+            device const char * brow = w_q8 + (uint64_t)win_r * args.nb01;
+            float sum = 0.0f;
+            for (int b = tiisg; b < nb; b += 32) {
+                device const char * blk = brow + (uint64_t)b * 34;
+                const float d = float(*(device const half *) blk);
+                device const char * qs = blk + 2;
+                const int base4 = b * 8;
+                float bsum = 0.0f;
+                for (int k = 0; k < 8; ++k) {
+                    const float4 qv = float4(qs[k*4 + 0], qs[k*4 + 1], qs[k*4 + 2], qs[k*4 + 3]);
+                    bsum += dot(qv, h4[base4 + k]);
+                }
+                sum += d * bsum;
+            }
+            sum = simd_sum(sum);
+            if (tiisg == 0) {
+                dst_tok[win_r] = sum;
+            }
+        }
+    }
+}
+
 // ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
 // tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
 kernel void kernel_rms_norm_pair_mm_f16(

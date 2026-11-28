@@ -175,12 +175,29 @@ void llama_model_inkling2::post_load_data() {
                 layer.wq->ne[0] == layer.attn_sink_proj->ne[0] &&
                 !get_w_scale(layer.wq) && !get_w_scale(layer.wqkv_gate) &&
                 !get_w_scale(layer.attn_rel) && !get_w_scale(layer.attn_sink_proj)) {
-            const int64_t n_qgrs = layer.wq->ne[1] + layer.wqkv_gate->ne[1] + layer.attn_rel->ne[1] + layer.attn_sink_proj->ne[1];
-            attn_qgrs[il] = concat_weights(
-                    { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.attn_sink_proj },
-                    { layer.wq->ne[0], n_qgrs, 1 },
-                    format("blk.%d.attn_qgrs", il).c_str());
+            const bool stack_kv = hparams.is_swa(il) &&
+                    layer.wq->type == layer.wk->type && layer.wq->type == layer.wv->type &&
+                    layer.wq->ne[0] == layer.wk->ne[0] && layer.wq->ne[0] == layer.wv->ne[0] &&
+                    !get_w_scale(layer.wk) && !get_w_scale(layer.wv);
+            if (stack_kv) {
+                const int64_t n_all = layer.wq->ne[1] + layer.wqkv_gate->ne[1] + layer.attn_rel->ne[1] +
+                        layer.attn_sink_proj->ne[1] + layer.wk->ne[1] + layer.wv->ne[1];
+                attn_qgrs[il] = concat_weights(
+                        { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.attn_sink_proj, layer.wk, layer.wv },
+                        { layer.wq->ne[0], n_all, 1 },
+                        format("blk.%d.attn_qgrs", il).c_str());
+            } else {
+                const int64_t n_qgrs = layer.wq->ne[1] + layer.wqkv_gate->ne[1] + layer.attn_rel->ne[1] + layer.attn_sink_proj->ne[1];
+                attn_qgrs[il] = concat_weights(
+                        { layer.wq, layer.wqkv_gate, layer.attn_rel, layer.attn_sink_proj },
+                        { layer.wq->ne[0], n_qgrs, 1 },
+                        format("blk.%d.attn_qgrs", il).c_str());
+            }
         }
+    }
+
+    if (!getenv("LLAMA_LM_HEAD_SCREEN_DISABLE") && output && output->type == GGML_TYPE_Q8_0) {
+        lm_head_sign = build_lm_head_sign_q8_0(output, hparams.n_vocab_unpadded);
     }
 
     if (getenv("LLAMA_CONV_FOLD_DISABLE")) {
@@ -717,26 +734,48 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * Rcur   = nullptr;
 
         if (use_qgrs) {
-            ggml_tensor * qgrs = build_lora_mm(qgrs_map.at(ip), inputs[0]);
-            proj[3] = build_lora_mm(layer.wk, inputs[1]);
-            proj[4] = build_lora_mm(layer.wv, inputs[2]);
-
-            for (ggml_tensor * t : { qgrs, proj[3], proj[4], k_taps, v_taps }) {
-                if (t) {
-                    ggml_build_forward_expand(gf, t);
-                }
-            }
-
             const int64_t nq = layer.wq->ne[1];
             const int64_t ng = layer.wqkv_gate->ne[1];
             const int64_t nr = layer.attn_rel->ne[1];
             const int64_t ns = layer.attn_sink_proj->ne[1];
-            const size_t  es = ggml_element_size(qgrs);
+            const int64_t nk = layer.wk->ne[1];
+            const int64_t nv = layer.wv->ne[1];
+            const int64_t n_qgrs_only = nq + ng + nr + ns;
 
-            Qcur    = ggml_view_3d(ctx0, qgrs, n_embd_head,        n_head, n_tokens, n_embd_head*es,        qgrs->nb[1], 0);
-            proj[1] = ggml_view_2d(ctx0, qgrs, ng,                         n_tokens,                        qgrs->nb[1], nq*es);
-            Rcur    = ggml_view_3d(ctx0, qgrs, hparams.n_relative, n_head, n_tokens, hparams.n_relative*es, qgrs->nb[1], (nq + ng)*es);
-            sinks   = ggml_view_2d(ctx0, qgrs, ns,                         n_tokens,                        qgrs->nb[1], (nq + ng + nr)*es);
+            ggml_tensor * w_qgrs = qgrs_map.at(ip);
+            const bool has_stacked_kv = w_qgrs->ne[1] == n_qgrs_only + nk + nv;
+
+            if (has_stacked_kv && !messages && n_tokens == 1) {
+                // SWA pass-0/prelude/postlude: inputs[0] == inputs[1] == inputs[2], compute all 6 projections in one matmul
+                ggml_tensor * qgrs = build_lora_mm(w_qgrs, inputs[0]);
+                ggml_build_forward_expand(gf, qgrs);
+                const size_t es = ggml_element_size(qgrs);
+                Qcur    = ggml_view_3d(ctx0, qgrs, n_embd_head,        n_head, n_tokens, n_embd_head*es,        qgrs->nb[1], 0);
+                proj[1] = ggml_view_2d(ctx0, qgrs, ng,                         n_tokens,                        qgrs->nb[1], nq*es);
+                Rcur    = ggml_view_3d(ctx0, qgrs, hparams.n_relative, n_head, n_tokens, hparams.n_relative*es, qgrs->nb[1], (nq + ng)*es);
+                sinks   = ggml_view_2d(ctx0, qgrs, ns,                         n_tokens,                        qgrs->nb[1], (nq + ng + nr)*es);
+                proj[3] = ggml_view_2d(ctx0, qgrs, nk,                         n_tokens,                        qgrs->nb[1], n_qgrs_only*es);
+                proj[4] = ggml_view_2d(ctx0, qgrs, nv,                         n_tokens,                        qgrs->nb[1], (n_qgrs_only + nk)*es);
+            } else {
+                ggml_tensor * w_q = has_stacked_kv
+                    ? ggml_view_2d(ctx0, w_qgrs, w_qgrs->ne[0], n_qgrs_only, w_qgrs->nb[1], 0)
+                    : w_qgrs;
+                ggml_tensor * qgrs = build_lora_mm(w_q, inputs[0]);
+                proj[3] = build_lora_mm(layer.wk, inputs[1]);
+                proj[4] = build_lora_mm(layer.wv, inputs[2]);
+
+                for (ggml_tensor * t : { qgrs, proj[3], proj[4], k_taps, v_taps }) {
+                    if (t) {
+                        ggml_build_forward_expand(gf, t);
+                    }
+                }
+
+                const size_t es = ggml_element_size(qgrs);
+                Qcur    = ggml_view_3d(ctx0, qgrs, n_embd_head,        n_head, n_tokens, n_embd_head*es,        qgrs->nb[1], 0);
+                proj[1] = ggml_view_2d(ctx0, qgrs, ng,                         n_tokens,                        qgrs->nb[1], nq*es);
+                Rcur    = ggml_view_3d(ctx0, qgrs, hparams.n_relative, n_head, n_tokens, hparams.n_relative*es, qgrs->nb[1], (nq + ng)*es);
+                sinks   = ggml_view_2d(ctx0, qgrs, ns,                         n_tokens,                        qgrs->nb[1], (nq + ng + nr)*es);
+            }
         } else {
             // the dense input projections, split between the ANE and the GPU when enabled
             {
@@ -981,7 +1020,14 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur);
+    const auto & m_ink = static_cast<const llama_model_inkling2 &>(model);
+    const bool use_screen = m_ink.lm_head_sign && cur->ne[1] >= 1 && cur->ne[1] <= 8 &&
+            !cparams.embeddings && (!loras || loras->empty()) && !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
+    if (use_screen) {
+        cur = ggml_lm_head_screen(ctx0, model.output, cur, m_ink.lm_head_sign, hparams.n_vocab_unpadded);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
 
     if (hparams.f_final_logit_softcapping != 0.0f) {
         const float cap = hparams.f_final_logit_softcapping;
@@ -989,8 +1035,10 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
         cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/cap)), cap);
     }
 
-    // drop the padded vocabulary
-    cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    // drop the padded vocabulary (already unpadded when use_screen is true)
+    if (!use_screen) {
+        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, hparams.n_vocab_unpadded, cur->ne[1], cur->nb[1], 0));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

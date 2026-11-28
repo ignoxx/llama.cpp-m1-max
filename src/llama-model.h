@@ -1117,6 +1117,8 @@ protected:
     ggml_tensor * concat_weights(const std::vector<const ggml_tensor *> & srcs, const std::array<int64_t, 3> & ne, const char * name,
             const std::function<void(uint8_t * data, size_t nbytes)> & edit = nullptr, ggml_type type_out = GGML_TYPE_COUNT);
 
+    ggml_tensor * build_lm_head_sign_q8_0(const ggml_tensor * output_w, int64_t n_vocab_unpadded);
+
     struct impl;
     std::unique_ptr<impl> pimpl;
 };
