@@ -193,6 +193,9 @@ void llama_model_inkling2::post_load_data() {
                         { layer.wq->ne[0], n_qgrs, 1 },
                         format("blk.%d.attn_qgrs", il).c_str());
             }
+            if (hdmd.rot.count(layer.wq)) {
+                hdmd.rot.emplace(attn_qgrs[il], hdmd.rot.at(layer.wq));
+            }
         }
         if (!getenv("LLAMA_INKLING_ROUTER_F32") && layer.ffn_gate_inp && layer.ffn_gate_inp->type == GGML_TYPE_F32) {
             router_f16[layer.ffn_gate_inp] = concat_weights({ layer.ffn_gate_inp },
@@ -779,7 +782,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 ggml_tensor * w_q = has_stacked_kv
                     ? ggml_view_2d(ctx0, w_qgrs, w_qgrs->ne[0], n_qgrs_only, w_qgrs->nb[1], 0)
                     : w_qgrs;
-                ggml_tensor * qgrs = build_lora_mm(w_q, inputs[0]);
+                ggml_tensor * inp0_q = has_stacked_kv ? build_hadamard_input(w_qgrs, inputs[0]) : inputs[0];
+                ggml_tensor * qgrs = build_lora_mm(w_q, inp0_q);
                 proj[3] = build_lora_mm(layer.wk, inputs[1]);
                 proj[4] = build_lora_mm(layer.wv, inputs[2]);
 
@@ -928,6 +932,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         const bool fuse_attn_out_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
                 (layer.wo->type == GGML_TYPE_Q8_0 || layer.wo->type == GGML_TYPE_IQ4_NL || layer.wo->type == GGML_TYPE_Q4_0) && layer.wo->ne[0] % 32 == 0 &&
                 (!loras || loras->empty()) && folded_map.count(layer.attn_post_conv) &&
+                (!hdmd || !hdmd->rot.count(layer.wo)) &&
                 !getenv("LLAMA_CONV_STEP_DISABLE") && !getenv("LLAMA_ATTN_OUT_CONV_DISABLE");
         if (fuse_attn_out_conv) {
             const int64_t n_conv = hparams.n_shortconv_l_cache;

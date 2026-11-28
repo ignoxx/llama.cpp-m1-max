@@ -3311,6 +3311,49 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
     if (!prune_list.empty()) { gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_BLOCK_COUNT).c_str(), blk_id); }
 
+    const char * hdmd_env = getenv("LLAMA_QUANT_HADAMARD");
+    const int hdmd_bs = hdmd_env ? atoi(hdmd_env) : 0;
+    const bool hdmd_no_wo = getenv("LLAMA_QUANT_HADAMARD_NO_WO") != nullptr;
+    const auto is_hdmd_target = [hdmd_bs, hdmd_no_wo](const std::string & name, int64_t ne0) -> bool {
+        if (hdmd_bs < 64 || (hdmd_bs & (hdmd_bs - 1)) != 0 || ne0 % hdmd_bs != 0) {
+            return false;
+        }
+        if (name.compare(0, 4, "blk.") != 0) { return false; }
+        size_t pos = 4;
+        while (pos < name.size() && isdigit((unsigned char) name[pos])) { pos++; }
+        if (pos == 4 || pos >= name.size() || name[pos] != '.') { return false; }
+        const std::string suf = name.substr(pos + 1);
+        static const char * kinds[] = {
+            "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+            "attn_rel.weight", "attn_sink_proj.weight", "attn_output.weight",
+            "ffn_gate_up_exps.weight", "ffn_down_exps.weight",
+        };
+        for (const char * k : kinds) {
+            if (suf == k) {
+                if (hdmd_no_wo && suf == "attn_output.weight") { return false; }
+                return true;
+            }
+        }
+        return false;
+    };
+    if (hdmd_bs >= 64 && (hdmd_bs & (hdmd_bs - 1)) == 0) {
+        std::vector<const char *> hdmd_names;
+        for (const auto * wt : tensors) {
+            if (is_hdmd_target(wt->tensor->name, wt->tensor->ne[0])) {
+                hdmd_names.push_back(wt->tensor->name);
+            }
+        }
+        if (!hdmd_names.empty()) {
+            gguf_set_val_u32(ctx_out.get(), "prism.hadamard.version", 1);
+            gguf_set_val_u32(ctx_out.get(), "prism.hadamard.block_size", (uint32_t) hdmd_bs);
+            gguf_set_val_str(ctx_out.get(), "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+            gguf_set_val_str(ctx_out.get(), "prism.hadamard.axis", "input-last-dimension");
+            gguf_set_val_str(ctx_out.get(), "prism.hadamard.sign_mode", "identity");
+            gguf_set_arr_str(ctx_out.get(), "prism.hadamard.weight_names", hdmd_names.data(), hdmd_names.size());
+            LLAMA_LOG_INFO("%s: prism.hadamard block_size=%d on %zu tensors\n", __func__, hdmd_bs, hdmd_names.size());
+        }
+    }
+
     // keep_split requires that the weights are sorted by split index
     if (params->keep_split) {
         std::sort(tensors.begin(), tensors.end(), [](const llama_model_loader::llama_tensor_weight * a, const llama_model_loader::llama_tensor_weight * b) {
@@ -3561,7 +3604,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         const ggml_type new_type = tm.target_type;
 
         // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
-        bool quantize = cur_type != new_type;
+        const bool do_hdmd = is_hdmd_target(tensor->name, tensor->ne[0]);
+        bool quantize = cur_type != new_type || do_hdmd;
 
         size_t new_size;
 
@@ -3653,13 +3697,53 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                     const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
 
                     const float * f32_data;
-                    if (tensor->type == GGML_TYPE_F32) {
+                    if (tensor->type == GGML_TYPE_F32 && !do_hdmd) {
                         f32_data = (const float *) src;
                     } else {
                         if (f32_conv_buf.size() < (size_t) nelements_cur) {
                             f32_conv_buf.resize(nelements_cur);
                         }
-                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                        if (tensor->type == GGML_TYPE_F32) {
+                            memcpy(f32_conv_buf.data(), src, (size_t) nelements_cur * sizeof(float));
+                        } else {
+                            llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
+                        }
+                        if (do_hdmd) {
+                            const float inv_s = 1.0f / sqrtf((float) hdmd_bs);
+                            float * fbuf = (float *) f32_conv_buf.data();
+                            auto fwht_rows = [&](int64_t r0, int64_t r1) {
+                                for (int64_t r = r0; r < r1; ++r) {
+                                    float * row = fbuf + r * n_per_row;
+                                    for (int64_t off = 0; off < n_per_row; off += hdmd_bs) {
+                                        float * x = row + off;
+                                        for (int len = 1; len < hdmd_bs; len <<= 1) {
+                                            for (int ii = 0; ii < hdmd_bs; ii += 2 * len) {
+                                                for (int jj = 0; jj < len; ++jj) {
+                                                    const float a = x[ii + jj];
+                                                    const float b = x[ii + jj + len];
+                                                    x[ii + jj]       = a + b;
+                                                    x[ii + jj + len] = a - b;
+                                                }
+                                            }
+                                        }
+                                        for (int jj = 0; jj < hdmd_bs; ++jj) { x[jj] *= inv_s; }
+                                    }
+                                }
+                            };
+                            if (nthread > 1 && nrows_cur >= nthread) {
+                                const int64_t step = (nrows_cur + nthread - 1) / nthread;
+                                for (int t = 1; t < nthread; ++t) {
+                                    const int64_t r0 = t * step;
+                                    const int64_t r1 = std::min(nrows_cur, r0 + step);
+                                    if (r0 < r1) { workers.emplace_back(fwht_rows, r0, r1); }
+                                }
+                                fwht_rows(0, std::min(nrows_cur, step));
+                                for (auto & w : workers) { w.join(); }
+                                workers.clear();
+                            } else {
+                                fwht_rows(0, nrows_cur);
+                            }
+                        }
                         f32_data = (const float *) f32_conv_buf.data();
                     }
 
