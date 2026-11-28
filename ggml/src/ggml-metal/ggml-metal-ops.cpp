@@ -4002,7 +4002,7 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
     } else {
         static const bool situ_disable = getenv("GGML_METAL_MMID_SITU_DISABLE") && atoi(getenv("GGML_METAL_MMID_SITU_DISABLE")) != 0;
         static const bool mdc_disable  = getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE") && atoi(getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE")) != 0;
-        static const bool ind_enabled  = getenv("GGML_METAL_MV_ID_IND") && atoi(getenv("GGML_METAL_MV_ID_IND")) != 0;
+        static const bool ind_enabled  = !getenv("GGML_METAL_MV_ID_IND") || atoi(getenv("GGML_METAL_MV_ID_IND")) != 0;
         static std::atomic<uint32_t> ind_slot_counter{0};
         const bool can_ind = ind_enabled && op->src[0]->type == GGML_TYPE_IQ4_NL &&
             ne21 >= 2 && ne21 <= 8 && ne02 <= 128 && ne20*ne21 <= 64 &&

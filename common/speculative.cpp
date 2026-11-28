@@ -1794,20 +1794,28 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
 // Maximizes expected tokens/sec: r* = argmax_r U(r) / (t_draft + t_verify(r))
 // where U(r) = 1 + sum_{k=1}^{r-1} prod_{j=1}^k c_j^gamma, 100% lossless (exact parity).
 struct dflash2_dcut_state {
-    static constexpr double default_ratios[8] = { 0.24, 0.37, 0.50, 0.62, 0.73, 0.83, 0.92, 1.00 };
-    bool   initialized = false;
-    double draft_ms    = 5.0;
+    static constexpr double default_ratios[8] = { 0.30, 0.44, 0.56, 0.67, 0.77, 0.86, 0.94, 1.00 };
+    bool   initialized    = false;
+    double draft_ms       = 5.0;
     double verify_ms[16];
-    double gamma       = 1.0;
+    double gamma          = 1.0;
+    double ema_speedup    = 1.0;
+    int    n_obs          = 0;
+    int    skip_remaining = 0;
+    int    skip_backoff   = 0;
 
     dflash2_dcut_state() {
         reset();
     }
 
     void reset() {
-        initialized = false;
-        draft_ms    = 5.0;
-        gamma       = 1.0;
+        initialized    = false;
+        draft_ms       = 5.0;
+        gamma          = 1.0;
+        ema_speedup    = 1.0;
+        n_obs          = 0;
+        skip_remaining = 0;
+        skip_backoff   = 0;
         const double base_8 = 100.0;
         for (int i = 0; i < 16; ++i) {
             const double ratio = i < 8 ? default_ratios[i] : (1.0 + 0.08 * (i - 7));
@@ -1892,6 +1900,18 @@ struct dflash2_dcut_state {
             const double err = std::clamp((pred - (double) acc) / (double) (verify_r - 1), -1.0, 1.0);
             gamma = std::clamp(gamma * std::exp(0.08 * err), 0.25, 4.0);
         }
+        if (verify_ms_obs > 0.5 && verify_ms_obs < 5000.0) {
+            const double step_speedup = (1.0 + (double) acc) * verify_ms[0] / std::max(1.0, draft_ms_obs + verify_ms_obs);
+            ema_speedup = n_obs == 0 ? step_speedup : (0.75 * ema_speedup + 0.25 * step_speedup);
+            ++n_obs;
+            if (verify_r == 1 || (n_obs >= 3 && ema_speedup < 0.96 && acc == 0)) {
+                skip_backoff = std::min(16, skip_backoff == 0 ? 2 : skip_backoff * 2);
+                skip_remaining = skip_backoff;
+            } else if (step_speedup >= 1.05 || acc >= 2) {
+                skip_backoff = 0;
+                skip_remaining = 0;
+            }
+        }
     }
 };
 
@@ -1899,6 +1919,7 @@ struct dflash2_dcut_state {
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
     bool    dcut_enabled   = true;
+    bool    skip_enabled   = true;
     uint32_t dcut_r_min    = 1;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
@@ -1921,6 +1942,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         const char * env_dcut = getenv("LLAMA_DFLASH2_DCUT");
         dcut_enabled = !env_dcut || atoi(env_dcut) != 0;
+        const char * env_skip = getenv("LLAMA_DFLASH2_SKIP");
+        skip_enabled = !env_skip || atoi(env_skip) != 0;
         const char * env_rmin = getenv("LLAMA_DFLASH2_DCUT_RMIN");
         if (env_rmin) {
             dcut_r_min = (uint32_t) std::max(1, atoi(env_rmin));
@@ -1952,6 +1975,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             dflash2_seed[seq_id] = -1;
             pending_verify[seq_id] = false;
             last_verify_r[seq_id] = 0;
+            dcut[seq_id].skip_remaining = 0;
+            dcut[seq_id].skip_backoff = 0;
+            dcut[seq_id].ema_speedup = 1.0;
+            dcut[seq_id].n_obs = 0;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -2006,6 +2033,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+                continue;
+            }
+            if (dcut_enabled && skip_enabled && dcut[seq_id].skip_remaining > 0) {
+                --dcut[seq_id].skip_remaining;
                 continue;
             }
 

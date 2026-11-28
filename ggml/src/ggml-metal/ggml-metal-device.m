@@ -1385,6 +1385,11 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
+        if (dev->moe_ind_buf) {
+            ggml_metal_buffer_free(dev->moe_ind_buf);
+            dev->moe_ind_buf = NULL;
+        }
+
         ggml_metal_fusion_info_free(dev->finfo);
 
         ggml_metal_rsets_free(dev->rsets);
