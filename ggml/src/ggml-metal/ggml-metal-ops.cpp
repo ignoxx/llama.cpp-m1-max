@@ -2638,7 +2638,8 @@ int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
 
     auto pipeline = ggml_metal_library_get_pipeline_depth_mix(lib, args.n_state, has_norm);
 
-    const int nth = std::min(cur->ne[0] % 4 == 0 ? 256 : 512, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    const int nth_want = (cur->ne[0] % 4 == 0) ? ((has_norm && n_pairs == 1) ? 512 : 256) : 512;
+    const int nth = std::min(nth_want, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
     const size_t smem = GGML_PAD((nth/32 + 1)*(GGML_METAL_DEPTH_MIX_MAX_STATES + 2)*sizeof(float), 16);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);

@@ -598,15 +598,29 @@ void llama_model_inkling2::graph::prebuild_histories() {
         ggml_tensor * states = ggml_reshape_2d(ctx0, s, state_size, s->ne[1]);
         states_vec[il] = states;
 
-        ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size*(rs_zero >= 0), rs_zero*states->nb[1]*(rs_zero >= 0));
-        ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+        if (rs_zero >= 0) {
+            ggml_tensor * state_zero = ggml_view_1d(ctx0, states, state_size, rs_zero*states->nb[1]);
+            ggml_build_forward_expand(gf, ggml_fill_inplace(ctx0, state_zero, 0.0f));
+        }
     }
 
     const int64_t i0 = n_rs - recr->s_copy->ne[0];
+    const bool zero_copy_hist = n_tokens == 1 && n_seqs == 1 && n_rs == 1 && rs_zero < 0 &&
+            cparams.n_rs_seq == 0 && !getenv("LLAMA_HIST_COPY_FORCE");
     std::vector<ggml_tensor *> extras;
     extras.reserve(n_layers);
     for (int il = 0; il < n_layers; ++il) {
         ggml_tensor * s = kv_state->get_r_l(il);
+        if (zero_copy_hist && s->ne[1] == 1 && rs_head == 0) {
+            // Single-slot recurrent state: row 0 is both source and destination; all 1-tok conv kernels
+            // read channel r's past into registers before writing channel r's next state in the same thread.
+            ggml_tensor * h = ggml_view_3d(ctx0, states_vec[il],
+                    hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, 1,
+                    (hparams.n_shortconv_l_cache - 1)*ggml_element_size(states_vec[il]),
+                    states_vec[il]->nb[1], 0);
+            histories[il] = h;
+            continue;
+        }
         ggml_tensor * states_all = ggml_get_rows(ctx0, states_vec[il], recr->s_copy);
         ggml_tensor * h = ggml_view_2d(ctx0, states_all, state_size, n_seqs, states_all->nb[1], 0);
         h = ggml_reshape_3d(ctx0, h, hparams.n_shortconv_l_cache - 1, hparams.n_sconv_channels, n_seqs);

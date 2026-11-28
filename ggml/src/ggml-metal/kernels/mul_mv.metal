@@ -3080,7 +3080,7 @@ kernel void kernel_attn_out_conv_q8_0(
 
     for (int ib = ib0; ib < nb; ib += NSG * NQ) {
         FOR_UNROLL (short i = 0; i < NQ; ++i) {
-            yl[i] = yb[i] / (1.0f + exp(-gb[i]));
+            yl[i] = yb[i] / (1.0f + fast::exp(-gb[i]));
         }
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const int8_t * qs = ax[row][ib].qs + il * NQ;
