@@ -194,6 +194,11 @@ void llama_model_inkling2::post_load_data() {
                         format("blk.%d.attn_qgrs", il).c_str());
             }
         }
+        if (!getenv("LLAMA_INKLING_ROUTER_F32") && layer.ffn_gate_inp && layer.ffn_gate_inp->type == GGML_TYPE_F32) {
+            router_f16[layer.ffn_gate_inp] = concat_weights({ layer.ffn_gate_inp },
+                    { layer.ffn_gate_inp->ne[0], layer.ffn_gate_inp->ne[1], 1 },
+                    format("blk.%d.ffn_gate_inp.f16", il).c_str(), nullptr, GGML_TYPE_F16);
+        }
     }
 
     if (!getenv("LLAMA_LM_HEAD_SCREEN_DISABLE") && output && output->type == GGML_TYPE_Q8_0) {
@@ -1005,8 +1010,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                         states_tail, 1e-6f, layer.ffn_norm, hparams.f_norm_rms_eps),
                 n_embd, n_tail);
 
+        const auto & rmap = static_cast<const llama_model_inkling2 &>(model).router_f16;
+        ggml_tensor * router_w = rmap.count(layer.ffn_gate_inp) ? rmap.at(layer.ffn_gate_inp) : layer.ffn_gate_inp;
         ggml_tensor * moe_out = build_moe_ffn(ffn_in_tail,
-                layer.ffn_gate_inp,
+                router_w,
                 nullptr,
                 nullptr,
                 layer.ffn_down_exps,
@@ -1047,8 +1054,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ffn_folded.count(layer.ffn_post_conv) && !getenv("LLAMA_CONV_STEP_DISABLE");
     ggml_tensor * moe_w = nullptr;
 
+    const auto & rmap = static_cast<const llama_model_inkling2 &>(model).router_f16;
+    ggml_tensor * router_w = rmap.count(layer.ffn_gate_inp) ? rmap.at(layer.ffn_gate_inp) : layer.ffn_gate_inp;
+
     cur = build_moe_ffn(cur,
-            layer.ffn_gate_inp,
+            router_w,
             nullptr,
             nullptr,
             layer.ffn_down_exps,
