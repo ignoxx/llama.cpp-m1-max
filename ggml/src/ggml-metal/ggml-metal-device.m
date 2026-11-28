@@ -1916,7 +1916,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_SSM_CONV:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV_STEP:
-            return op->op_params[1] == 0 || (has_simdgroup_reduction && op->op_params[0] > 0 && op->op_params[0] <= 512);
+            return op->op_params[1] == 0 || (has_simdgroup_reduction && op->op_params[0] > 0 && op->op_params[0] <= 512 &&
+                    (op->op_params[4] == 0 || (op->type == GGML_TYPE_F16 && op->src[5] != NULL && op->src[5]->type == GGML_TYPE_I64)));
         case GGML_OP_SSM_CONV_DYN:
         case GGML_OP_SSM_CONV_SPLIT:
             return true;

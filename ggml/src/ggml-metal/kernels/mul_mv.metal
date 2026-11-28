@@ -3076,10 +3076,11 @@ kernel void kernel_attn_out_conv_q8_0(
 
     float yl[NQ];
     device const float * yb = y + ib0 * QK8_0 + il * NQ;
+    device const float * gb = (device const float *) gate + ib0 * QK8_0 + il * NQ;
 
     for (int ib = ib0; ib < nb; ib += NSG * NQ) {
         FOR_UNROLL (short i = 0; i < NQ; ++i) {
-            yl[i] = yb[i];
+            yl[i] = yb[i] / (1.0f + exp(-gb[i]));
         }
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
             device const int8_t * qs = ax[row][ib].qs + il * NQ;
@@ -3090,6 +3091,7 @@ kernel void kernel_attn_out_conv_q8_0(
             sumf[row] += sumq * float(ax[row][ib].d);
         }
         yb += NSG * NQ * QK8_0;
+        gb += NSG * NQ * QK8_0;
     }
 
     FOR_UNROLL (short row = 0; row < NR0; ++row) {

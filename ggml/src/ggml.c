@@ -6117,6 +6117,48 @@ struct ggml_tensor * ggml_ssm_conv_step_norm_to(
     return result;
 }
 
+struct ggml_tensor * ggml_ssm_conv_step_norm_kv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * c,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * state_out,
+        struct ggml_tensor  * kv_dst,
+        struct ggml_tensor  * kv_idxs,
+        int32_t               head_dim,
+        int32_t               norm_mode,
+        float                 norm_param,
+        float                 out_scale) {
+    GGML_ASSERT(norm_mode == 1 || norm_mode == 2);
+    GGML_ASSERT(head_dim > 0 && c->ne[1] % head_dim == 0);
+    GGML_ASSERT(kv_dst && kv_dst->type == GGML_TYPE_F16 && kv_dst->ne[0] == c->ne[1]);
+    GGML_ASSERT(kv_idxs && kv_idxs->type == GGML_TYPE_I64);
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && c->type == GGML_TYPE_F32);
+    GGML_ASSERT(state_out && state_out->type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_view_tensor(ctx, kv_dst);
+    result->op     = GGML_OP_SSM_CONV_STEP;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = c;
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && dynamic->nb[0] == sizeof(float));
+        GGML_ASSERT(dynamic->ne[0] == c->ne[0]*(c->ne[1]/head_dim) && ggml_nrows(dynamic) == past->ne[2]);
+        result->src[3] = dynamic;
+    }
+    result->src[4] = state_out;
+    result->src[5] = kv_idxs;
+    result->src[6] = kv_dst;
+
+    ggml_set_op_params_i32(result, 0, head_dim);
+    ggml_set_op_params_i32(result, 1, norm_mode);
+    ggml_set_op_params_f32(result, 2, norm_param);
+    ggml_set_op_params_f32(result, 3, out_scale);
+    ggml_set_op_params_i32(result, 4, 1);
+    return result;
+}
+
 // ggml_ane_mm
 
 struct ggml_tensor * ggml_ane_mm(

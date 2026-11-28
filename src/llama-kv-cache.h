@@ -210,6 +210,10 @@ public:
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
+    // raw 2D F16 KV cache backing tensor when single-stream and non-transposed (for fused conv+norm+store)
+    ggml_tensor * get_k_raw_f16(int32_t il) const;
+    ggml_tensor * get_v_raw_f16(int32_t il) const;
+
     // store k_cur and v_cur in the cache based on the provided head location
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
@@ -430,6 +434,10 @@ public:
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
+
+    // raw 2D F16 KV cache backing tensor when single-stream and non-transposed (for fused conv+norm+store)
+    ggml_tensor * get_k_raw_f16(int32_t il) const;
+    ggml_tensor * get_v_raw_f16(int32_t il) const;
 
     // store k_cur and v_cur in the cache based on the provided head location
     // note: the heads in k_cur and v_cur should be laid out contiguously in memory

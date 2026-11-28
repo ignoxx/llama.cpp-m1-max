@@ -832,6 +832,18 @@ kernel void kernel_ssm_conv_step_norm_f32(
         ? args.norm_param / max(sqrt(tot_ss), args.norm_param)
         : rsqrt(tot_ss/hd + args.norm_param);
 
+    if (args.kv_f16) {
+        const int64_t kv_row = ((device const int64_t *) moe_w)[s];
+        device half * kv_dst = (device half *) (dst + (uint64_t) kv_row * args.nb1);
+        idx = 0;
+        for (int d = tiitg; d < hd; d += ntg, ++idx) {
+            const int r = r0 + d;
+            const float v = use_reg ? reg[idx] : 0.0f;
+            kv_dst[r] = half(v * scale);
+        }
+        return;
+    }
+
     idx = 0;
     for (int d = tiitg; d < hd; d += ntg, ++idx) {
         const int r = r0 + d;

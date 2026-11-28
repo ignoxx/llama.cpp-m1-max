@@ -2314,13 +2314,15 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * past  = op->src[0];
     const ggml_tensor * cur   = op->src[1];
     const ggml_tensor * c     = op->src[2];
-    const ggml_tensor * moe_w = op->src[5];
 
     const int32_t head_dim   = ggml_get_op_params_i32(op, 0);
     const int32_t norm_mode  = ggml_get_op_params_i32(op, 1);
     const float   norm_param = ggml_get_op_params_f32(op, 2);
     const float   out_scale0 = ggml_get_op_params_f32(op, 3);
     const float   out_scale  = out_scale0 != 0.0f ? out_scale0 : 1.0f;
+    const bool    kv_f16     = norm_mode != 0 && ggml_get_op_params_i32(op, 4) != 0;
+    const ggml_tensor * moe_w   = kv_f16 ? nullptr : op->src[5];
+    const ggml_tensor * kv_idxs = kv_f16 ? op->src[5] : nullptr;
 
     ggml_metal_kargs_ssm_conv_step args = {
         /*.n          =*/ (int32_t) c->ne[0],
@@ -2341,6 +2343,7 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
         /*.norm_mode  =*/ norm_mode,
         /*.norm_param =*/ norm_param,
         /*.out_scale  =*/ out_scale,
+        /*.kv_f16     =*/ kv_f16 ? 1 : 0,
     };
 
     const bool has_norm = norm_mode != 0;
@@ -2354,7 +2357,7 @@ int ggml_metal_op_ssm_conv_step(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   4);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3] ? op->src[3] : op), 5);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[4] ? op->src[4] : op), 6);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(moe_w ? moe_w : op),          7);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(kv_f16 ? kv_idxs : (moe_w ? moe_w : op)), 7);
 
     if (has_norm) {
         int nth = 32;

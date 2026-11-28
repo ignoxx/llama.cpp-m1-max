@@ -1479,6 +1479,21 @@ ggml_tensor * llama_kv_cache::get_v_scale(int32_t il) const {
     return layers[ikv].v_scale;
 }
 
+ggml_tensor * llama_kv_cache::get_k_raw_f16(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * k = layers[ikv].k;
+    return (k && k->type == GGML_TYPE_F16 && k->ne[2] == 1) ? k : nullptr;
+}
+
+ggml_tensor * llama_kv_cache::get_v_raw_f16(int32_t il) const {
+    if (v_trans) {
+        return nullptr;
+    }
+    const int32_t ikv = map_layer_ids.at(il);
+    ggml_tensor * v = layers[ikv].v;
+    return (v && v->type == GGML_TYPE_F16 && v->ne[2] == 1) ? v : nullptr;
+}
+
 ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const {
     GGML_UNUSED(sinfo);
 
@@ -3095,6 +3110,14 @@ ggml_tensor * llama_kv_cache_context::get_k_scale(int32_t il) const {
 
 ggml_tensor * llama_kv_cache_context::get_v_scale(int32_t il) const {
     return kv->get_v_scale(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_raw_f16(int32_t il) const {
+    return kv->get_k_raw_f16(il);
+}
+
+ggml_tensor * llama_kv_cache_context::get_v_raw_f16(int32_t il) const {
+    return kv->get_v_raw_f16(il);
 }
 
 ggml_tensor * llama_kv_cache_context::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {

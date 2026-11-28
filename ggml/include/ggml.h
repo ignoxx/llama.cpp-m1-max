@@ -2529,6 +2529,21 @@ extern "C" {
             float                 norm_param,
             float                 out_scale);
 
+    // same as ggml_ssm_conv_step_norm_to, but writes normalized F16 result directly into kv_dst[kv_idxs[s]] (fuses SET_ROWS)
+    GGML_API struct ggml_tensor * ggml_ssm_conv_step_norm_kv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * state_out,
+            struct ggml_tensor  * kv_dst,
+            struct ggml_tensor  * kv_idxs,
+            int32_t               head_dim,
+            int32_t               norm_mode,
+            float                 norm_param,
+            float                 out_scale);
+
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,
             struct ggml_tensor  * sx,

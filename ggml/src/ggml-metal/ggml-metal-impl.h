@@ -1123,6 +1123,7 @@ typedef struct {
     int32_t  norm_mode;  // 0: none, 1: L2 clip (threshold=norm_param), 2: RMS norm (eps=norm_param)
     float    norm_param;
     float    out_scale;  // scale applied to conv output before norm (when norm_mode != 0)
+    int32_t  kv_f16;     // 1: write F16 result directly to dst[kv_idxs[s]] (buffer 7 = kv_idxs I64)
 } ggml_metal_kargs_ssm_conv_step;
 
 typedef struct {
