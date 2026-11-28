@@ -126,6 +126,11 @@ struct ggml_metal_op {
 
     int debug_graph;
 
+    // per-encoder cache for compacted MoE indirect-dispatch buffer (reused between gate_up and down when ids & grid_x match)
+    const ggml_tensor *  last_moe_ids    = nullptr;
+    int32_t              last_moe_grid_x = 0;
+    ggml_metal_buffer_id last_moe_bid    = { nullptr, 0 };
+
 private:
     ggml_cgraph * gf;
 
@@ -4013,7 +4018,8 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
         static const bool mdc_disable  = getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE") && atoi(getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE")) != 0;
         static const bool ind_enabled  = !getenv("GGML_METAL_MV_ID_IND") || atoi(getenv("GGML_METAL_MV_ID_IND")) != 0;
         static std::atomic<uint32_t> ind_slot_counter{0};
-        const bool can_ind = ind_enabled && op->src[0]->type == GGML_TYPE_IQ4_NL &&
+        const bool can_ind = ind_enabled &&
+            (op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0) &&
             ne21 >= 2 && ne21 <= 8 && ne02 <= 128 && ne20*ne21 <= 64 &&
             ne00 % (32*N_LK_IQ4_NL_ID) == 0;
         int n_fuse_mmid = 1;
@@ -4070,16 +4076,24 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             const int64_t grid_x    = (half_rows + nr0*nsg - 1)/(nr0*nsg);
 
             if (can_ind) {
-                const uint32_t slot = ind_slot_counter.fetch_add(1, std::memory_order_relaxed);
-                ggml_metal_buffer_id bid_ind = ggml_metal_device_get_moe_ind_buf(ctx->dev, slot);
-                ggml_metal_kargs_moe_compact cargs = { ne20, ne21, nb21, ne02, (int32_t) grid_x };
-                auto p_cmp = ggml_metal_library_get_pipeline_moe_compact(lib);
-                ggml_metal_encoder_set_pipeline(enc, p_cmp);
-                ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
-                ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
-                ggml_metal_encoder_set_buffer  (enc, bid_ind,  2);
-                ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 128, 1, 1);
-                ggml_metal_encoder_memory_barrier(enc);
+                ggml_metal_buffer_id bid_ind;
+                if (ctx->last_moe_ids == op->src[2] && ctx->last_moe_grid_x == (int32_t) grid_x && ctx->last_moe_bid.metal != nullptr) {
+                    bid_ind = ctx->last_moe_bid;
+                } else {
+                    const uint32_t slot = ind_slot_counter.fetch_add(1, std::memory_order_relaxed);
+                    bid_ind = ggml_metal_device_get_moe_ind_buf(ctx->dev, slot);
+                    ggml_metal_kargs_moe_compact cargs = { ne20, ne21, nb21, ne02, (int32_t) grid_x };
+                    auto p_cmp = ggml_metal_library_get_pipeline_moe_compact(lib);
+                    ggml_metal_encoder_set_pipeline(enc, p_cmp);
+                    ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_ind,  2);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 128, 1, 1);
+                    ggml_metal_encoder_memory_barrier(enc);
+                    ctx->last_moe_ids    = op->src[2];
+                    ctx->last_moe_grid_x = (int32_t) grid_x;
+                    ctx->last_moe_bid    = bid_ind;
+                }
 
                 ggml_metal_encoder_set_pipeline(enc, pipeline);
                 ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4204,16 +4218,24 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
                 /*.nr0  =*/ nr0,
             };
 
-            const uint32_t slot = ind_slot_counter.fetch_add(1, std::memory_order_relaxed);
-            ggml_metal_buffer_id bid_ind = ggml_metal_device_get_moe_ind_buf(ctx->dev, slot);
-            ggml_metal_kargs_moe_compact cargs = { ne20, ne21, nb21, ne02, (int32_t) grid_x };
-            auto p_cmp = ggml_metal_library_get_pipeline_moe_compact(lib);
-            ggml_metal_encoder_set_pipeline(enc, p_cmp);
-            ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
-            ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
-            ggml_metal_encoder_set_buffer  (enc, bid_ind,  2);
-            ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 128, 1, 1);
-            ggml_metal_encoder_memory_barrier(enc);
+            ggml_metal_buffer_id bid_ind;
+            if (ctx->last_moe_ids == op->src[2] && ctx->last_moe_grid_x == (int32_t) grid_x && ctx->last_moe_bid.metal != nullptr) {
+                bid_ind = ctx->last_moe_bid;
+            } else {
+                const uint32_t slot = ind_slot_counter.fetch_add(1, std::memory_order_relaxed);
+                bid_ind = ggml_metal_device_get_moe_ind_buf(ctx->dev, slot);
+                ggml_metal_kargs_moe_compact cargs = { ne20, ne21, nb21, ne02, (int32_t) grid_x };
+                auto p_cmp = ggml_metal_library_get_pipeline_moe_compact(lib);
+                ggml_metal_encoder_set_pipeline(enc, p_cmp);
+                ggml_metal_encoder_set_bytes   (enc, &cargs, sizeof(cargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_src2, 1);
+                ggml_metal_encoder_set_buffer  (enc, bid_ind,  2);
+                ggml_metal_encoder_dispatch_threadgroups(enc, 1, 1, 1, 128, 1, 1);
+                ggml_metal_encoder_memory_barrier(enc);
+                ctx->last_moe_ids    = op->src[2];
+                ctx->last_moe_grid_x = (int32_t) grid_x;
+                ctx->last_moe_bid    = bid_ind;
+            }
 
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
@@ -4222,7 +4244,9 @@ int ggml_metal_op_mul_mat_id(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
             ggml_metal_encoder_set_buffer  (enc, bid_ind,  4);
             ggml_metal_encoder_set_buffer  (enc, bid_src2, 5);
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+            if (pipeline.smem > 0) {
+                ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+            }
             ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_ind, 32, nsg, 1);
 
             return 1;

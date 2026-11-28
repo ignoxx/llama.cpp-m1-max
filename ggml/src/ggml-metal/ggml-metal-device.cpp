@@ -1616,7 +1616,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_compact(ggml
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind_situ(ggml_metal_library_t lib, const ggml_tensor * op, int nt) {
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(nt == 2 || nt == 4 || nt == 8);
 
     char base[256];
@@ -1645,13 +1645,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind_si
     res.nr0  = 1*(16/N_LK_IQ4_NL_ID); // 4 output rows per simdgroup (NR0_OUT=1)
     res.nr1  = 1;
     res.nsg  = nsg;
-    res.smem = 32*sizeof(uint16_t);
+    res.smem = op->src[0]->type == GGML_TYPE_IQ4_NL ? 32*sizeof(uint16_t) : 0;
 
     return res;
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind(ggml_metal_library_t lib, const ggml_tensor * op, int nt) {
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0);
     GGML_ASSERT(nt == 2 || nt == 4 || nt == 8);
 
     char base[256];
@@ -1680,7 +1680,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_ind(gg
     res.nr0  = 2*(16/N_LK_IQ4_NL_ID); // 8 rows per simdgroup (NR0=2)
     res.nr1  = 1;
     res.nsg  = nsg;
-    res.smem = 32*sizeof(uint16_t);
+    res.smem = op->src[0]->type == GGML_TYPE_IQ4_NL ? 32*sizeof(uint16_t) : 0;
 
     return res;
 }

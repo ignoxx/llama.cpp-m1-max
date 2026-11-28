@@ -4597,6 +4597,242 @@ template [[host_name("kernel_mul_mv_id_ind_iq4_nl_f32_nt2")]] kernel kernel_mul_
 template [[host_name("kernel_mul_mv_id_ind_iq4_nl_f32_nt4")]] kernel kernel_mul_mv_id_ind_t kernel_mul_mv_id_ind_iq4_nl_f32<2, N_LK_IQ4_NL_ID, 4>;
 template [[host_name("kernel_mul_mv_id_ind_iq4_nl_f32_nt8")]] kernel kernel_mul_mv_id_ind_t kernel_mul_mv_id_ind_iq4_nl_f32<2, N_LK_IQ4_NL_ID, 8>;
 
+// Indirect-dispatch expert-major MUL_MAT_ID (Q8_0) + split SITU for n=2..8 (deduplicates Q8_0 tail layers blk.20-23!)
+template<short LK, short NT>
+kernel void kernel_mul_mv_id_ind_situ_q8_0_f32(
+        constant ggml_metal_kargs_mul_mv_id_situ & args_s,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ind_buf,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const ggml_metal_kargs_mul_mv_id args = args_s.base;
+    const short NSG = FC_mul_mv_nsg;
+
+    device const ggml_metal_moe_ind_entry & ent = ((device const ggml_metal_moe_ind_entry *) (ind_buf + 16))[tgpig.z];
+    const int expert = ent.expert;
+
+    const int half_rows = args.ne01 / 2;
+    constexpr short RG = 16 / LK;
+    const short rg = (tiisg / 2) / LK;
+    const int row = (tgpig.x * NSG + sgitg) * RG + rg;
+
+    if (expert == -2) {
+        if (tiisg % (2 * LK) == 0 && row < half_rows) {
+            const int n_pairs = args.nei0 * args.nei1;
+            for (int p = 0; p < n_pairs; ++p) {
+                const int tok  = p / args.nei0;
+                const int slot = p % args.nei0;
+                if (((device const int32_t *) (ids + tok * args.nbi1))[slot] < 0) {
+                    device float * dp = (device float *) (dst + slot * args.nb1 + (int64_t) tok * args.ne1 * args.nb1);
+                    dp[row] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    const int n = ent.count;
+    const int r_clamped = min(row, half_rows - 1);
+    const short ix = (tiisg / 2) % LK;
+    const short it = tiisg % 2;
+    const int nb   = args.ne00 / QK8_0;
+
+    device const block_q8_0 * xgp = (device const block_q8_0 *) (src0s + (uint64_t) expert * args.nb02 + (uint64_t) r_clamped * args.nb01) + ix;
+    device const block_q8_0 * xup = (device const block_q8_0 *) (src0s + (uint64_t) expert * args.nb02 + (uint64_t) (half_rows + r_clamped) * args.nb01) + ix;
+
+    device const float * yb[NT];
+    device       float * dp[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        const int p    = ent.pairs[min((int) t, n - 1)];
+        const int slot = p % args.nei0;
+        const int tok  = p / args.nei0;
+        yb[t] = (device const float *) (src1 + (slot % args.ne11) * args.nb11 + tok * args.nb12) + ix * QK8_0 + it * 16;
+        dp[t] = (device       float *) (dst  + slot * args.nb1 + (int64_t) tok * args.ne1 * args.nb1);
+    }
+
+    float sum_g[NT];
+    float sum_u[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        sum_g[t] = 0.0f;
+        sum_u[t] = 0.0f;
+    }
+
+    for (int ib = ix; ib < nb; ib += LK) {
+        const packed_short4 sg0 = *(device const packed_short4 *) (xgp->qs + 16 * it);
+        const packed_short4 sg1 = *(device const packed_short4 *) (xgp->qs + 16 * it + 8);
+        const half dg = xgp->d;
+        xgp += LK;
+
+        const packed_short4 su0 = *(device const packed_short4 *) (xup->qs + 16 * it);
+        const packed_short4 su1 = *(device const packed_short4 *) (xup->qs + 16 * it + 8);
+        const half du = xup->d;
+        xup += LK;
+
+        const half4 qg0 = dg * half4(as_type<char4>(short2(sg0.x, sg0.y)));
+        const half4 qg1 = dg * half4(as_type<char4>(short2(sg0.z, sg0.w)));
+        const half4 qg2 = dg * half4(as_type<char4>(short2(sg1.x, sg1.y)));
+        const half4 qg3 = dg * half4(as_type<char4>(short2(sg1.z, sg1.w)));
+
+        const half4 qu0 = du * half4(as_type<char4>(short2(su0.x, su0.y)));
+        const half4 qu1 = du * half4(as_type<char4>(short2(su0.z, su0.w)));
+        const half4 qu2 = du * half4(as_type<char4>(short2(su1.x, su1.y)));
+        const half4 qu3 = du * half4(as_type<char4>(short2(su1.z, su1.w)));
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < n) {
+                device const float4 * y4 = (device const float4 *) yb[t];
+                const half4 y0 = (half4) y4[0], y1 = (half4) y4[1], y2 = (half4) y4[2], y3 = (half4) y4[3];
+                const half4 ag = y0 * qg0 + y1 * qg1 + y2 * qg2 + y3 * qg3;
+                const half4 au = y0 * qu0 + y1 * qu1 + y2 * qu2 + y3 * qu3;
+                sum_g[t] += (float) ag[0] + (float) ag[1] + (float) ag[2] + (float) ag[3];
+                sum_u[t] += (float) au[0] + (float) au[1] + (float) au[2] + (float) au[3];
+                yb[t] += LK * QK8_0;
+            }
+        }
+    }
+
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        if (t < n) {
+            float vg = sum_g[t];
+            float vu = sum_u[t];
+            for (short o = LK; o >= 1; o >>= 1) {
+                vg += simd_shuffle_xor(vg, o);
+                vu += simd_shuffle_xor(vu, o);
+            }
+            if (tiisg % (2 * LK) == 0 && row < half_rows) {
+                const float x0  = args_s.swapped ? vu : vg;
+                const float x1  = args_s.swapped ? vg : vu;
+                const float sig = 1.0f / (1.0f + fast::exp(-x0));
+                const float act = (args_s.alpha * precise::tanh(args_s.inv_alpha * x0)) * sig;
+                const float up  = args_s.limit > 0.0f ? args_s.limit * precise::tanh(args_s.inv_limit * x1) : x1;
+                dp[t][row] = act * up;
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_ind_situ_q8_0_f32<N_LK_IQ4_NL_ID, 2>) kernel_mul_mv_id_ind_situ_q8_0_t;
+template [[host_name("kernel_mul_mv_id_ind_situ_q8_0_f32_nt2")]] kernel kernel_mul_mv_id_ind_situ_q8_0_t kernel_mul_mv_id_ind_situ_q8_0_f32<N_LK_IQ4_NL_ID, 2>;
+template [[host_name("kernel_mul_mv_id_ind_situ_q8_0_f32_nt4")]] kernel kernel_mul_mv_id_ind_situ_q8_0_t kernel_mul_mv_id_ind_situ_q8_0_f32<N_LK_IQ4_NL_ID, 4>;
+template [[host_name("kernel_mul_mv_id_ind_situ_q8_0_f32_nt8")]] kernel kernel_mul_mv_id_ind_situ_q8_0_t kernel_mul_mv_id_ind_situ_q8_0_f32<N_LK_IQ4_NL_ID, 8>;
+
+// Indirect-dispatch expert-major MUL_MAT_ID (Q8_0) for n=2..8 (ffn_down_exps, NR0=2)
+template<int NR0, short LK, short NT>
+kernel void kernel_mul_mv_id_ind_q8_0_f32(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0s,
+        device const char * src1,
+        device       char * dst,
+        device const char * ind_buf,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+
+    device const ggml_metal_moe_ind_entry & ent = ((device const ggml_metal_moe_ind_entry *) (ind_buf + 16))[tgpig.z];
+    const int expert = ent.expert;
+
+    constexpr short RG = 16 / LK;
+    const short rg = (tiisg / 2) / LK;
+    const int first_row = ((tgpig.x * NSG + sgitg) * RG + rg) * NR0;
+
+    if (expert == -2) {
+        if (tiisg % (2 * LK) == 0) {
+            const int n_pairs = args.nei0 * args.nei1;
+            for (int p = 0; p < n_pairs; ++p) {
+                const int tok  = p / args.nei0;
+                const int slot = p % args.nei0;
+                if (((device const int32_t *) (ids + tok * args.nbi1))[slot] < 0) {
+                    device float * dp = (device float *) dst + slot * args.ne0 + (int64_t) tok * args.ne1 * args.ne0;
+                    for (short row = 0; row < NR0 && first_row + row < args.ne0; ++row) {
+                        dp[first_row + row] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    const int n = ent.count;
+    const short ix = (tiisg / 2) % LK;
+    const short it = tiisg % 2;
+    const int nb   = args.ne00 / QK8_0;
+
+    device const block_q8_0 * xp[NR0];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        const int rr = min(first_row + row, (int) args.ne01 - 1);
+        xp[row] = (device const block_q8_0 *) (src0s + (uint64_t) expert * args.nb02 + (uint64_t) rr * args.nb01) + ix;
+    }
+
+    device const float * yb[NT];
+    device       float * dp[NT];
+    FOR_UNROLL (short t = 0; t < NT; ++t) {
+        const int p    = ent.pairs[min((int) t, n - 1)];
+        const int slot = p % args.nei0;
+        const int tok  = p / args.nei0;
+        yb[t] = (device const float *) (src1 + (slot % args.ne11) * args.nb11 + tok * args.nb12) + ix * QK8_0 + it * 16;
+        dp[t] = (device       float *) dst + slot * args.ne0 + (int64_t) tok * args.ne1 * args.ne0;
+    }
+
+    float sumf[NR0][NT];
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            sumf[row][t] = 0.0f;
+        }
+    }
+
+    for (int ib = ix; ib < nb; ib += LK) {
+        half4 qf[NR0][4];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const packed_short4 s0 = *(device const packed_short4 *) (xp[row]->qs + 16 * it);
+            const packed_short4 s1 = *(device const packed_short4 *) (xp[row]->qs + 16 * it + 8);
+            const half d = xp[row]->d;
+            xp[row] += LK;
+
+            qf[row][0] = d * half4(as_type<char4>(short2(s0.x, s0.y)));
+            qf[row][1] = d * half4(as_type<char4>(short2(s0.z, s0.w)));
+            qf[row][2] = d * half4(as_type<char4>(short2(s1.x, s1.y)));
+            qf[row][3] = d * half4(as_type<char4>(short2(s1.z, s1.w)));
+        }
+
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < n) {
+                device const float4 * y4 = (device const float4 *) yb[t];
+                const half4 y0 = (half4) y4[0], y1 = (half4) y4[1], y2 = (half4) y4[2], y3 = (half4) y4[3];
+                FOR_UNROLL (short row = 0; row < NR0; ++row) {
+                    const half4 a = y0 * qf[row][0] + y1 * qf[row][1] + y2 * qf[row][2] + y3 * qf[row][3];
+                    sumf[row][t] += (float) a[0] + (float) a[1] + (float) a[2] + (float) a[3];
+                }
+                yb[t] += LK * QK8_0;
+            }
+        }
+    }
+
+    FOR_UNROLL (short row = 0; row < NR0; ++row) {
+        FOR_UNROLL (short t = 0; t < NT; ++t) {
+            if (t < n) {
+                float v = sumf[row][t];
+                for (short o = LK; o >= 1; o >>= 1) {
+                    v += simd_shuffle_xor(v, o);
+                }
+                if (tiisg % (2 * LK) == 0 && first_row + row < args.ne0) {
+                    dp[t][first_row + row] = v;
+                }
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_mul_mv_id_ind_q8_0_f32<2, N_LK_IQ4_NL_ID, 2>) kernel_mul_mv_id_ind_q8_0_t;
+template [[host_name("kernel_mul_mv_id_ind_q8_0_f32_nt2")]] kernel kernel_mul_mv_id_ind_q8_0_t kernel_mul_mv_id_ind_q8_0_f32<2, N_LK_IQ4_NL_ID, 2>;
+template [[host_name("kernel_mul_mv_id_ind_q8_0_f32_nt4")]] kernel kernel_mul_mv_id_ind_q8_0_t kernel_mul_mv_id_ind_q8_0_f32<2, N_LK_IQ4_NL_ID, 4>;
+template [[host_name("kernel_mul_mv_id_ind_q8_0_f32_nt8")]] kernel kernel_mul_mv_id_ind_q8_0_t kernel_mul_mv_id_ind_q8_0_f32<2, N_LK_IQ4_NL_ID, 8>;
+
 template<int NR0, typename args_t>
 void kernel_mul_mv_iq4_xs_f32_impl(
         args_t args,

@@ -581,6 +581,7 @@ bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
 
     res &= head == mctx->get_head();
     res &= rs_z == mctx->get_rs_z();
+    res &= (s_copy->ne[0] != 1 || s_copy0 == mctx->s_copy(0));
 
     return res;
 }
@@ -1309,6 +1310,7 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= (inp_rs->s_copy->ne[0] != 1 || inp_rs->s_copy0 == mctx->get_recr()->s_copy(0));
 
     return res;
 }
@@ -1356,6 +1358,7 @@ bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= (inp_rs->s_copy->ne[0] != 1 || inp_rs->s_copy0 == mctx->get_recr()->s_copy(0));
 
     return res;
 }
@@ -1429,6 +1432,7 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= (inp_rs->s_copy->ne[0] != 1 || inp_rs->s_copy0 == mctx->get_recr()->s_copy(0));
 
     return res;
 }
@@ -1529,6 +1533,7 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    res &= (inp_rs->s_copy->ne[0] != 1 || inp_rs->s_copy0 == mctx->get_recr()->s_copy(0));
 
     return res;
 }
@@ -4259,6 +4264,7 @@ static std::unique_ptr<llm_graph_input_rs> build_rs_inp_impl(
 
     inp->head = mctx_cur->get_head();
     inp->rs_z = mctx_cur->get_rs_z();
+    inp->s_copy0 = mctx_cur->get_n_rs() > 0 ? mctx_cur->s_copy(0) : -1;
 
     inp->has_rep = mctx_cur->get_rs_replay();
     if (inp->has_rep) {
