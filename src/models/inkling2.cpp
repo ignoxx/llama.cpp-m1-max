@@ -346,7 +346,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     const bool has_dynamic = dynamic != nullptr;
 
     // one token of one sequence, the weights folded: the conv and the next state in one op, then one copy into the cache
-    if (n_tokens == 1 && n_seqs == 1 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) && !getenv("LLAMA_CONV_STEP_DISABLE")) {
+    // safe even when cparams.n_rs_seq > 0: for n=1, build_conv_state_store writes only Kw=1 slot (slot 0 = head), which is this exact cell
+    if (n_tokens == 1 && n_seqs == 1 && is_folded && (!dynamic || taps_rev) && !getenv("LLAMA_CONV_STEP_DISABLE")) {
         ggml_tensor * w = it->second;
 
         // the residual in the same kernel (the post convolutions, whose output scale is in the weights), and the next
@@ -379,8 +380,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
     }
 
     // a batch of one sequence, the weights folded: the conv reads [past; cur] in place, writes the next state
-    // straight into its cache cell, and fuses output scale and residual add (works for any n_tokens >= 2, including pp2)
-    if (n_seqs == 1 && n_tokens >= 2 && cparams.n_rs_seq == 0 && is_folded && (!dynamic || taps_rev) &&
+    // (including Kw rollback slots when cparams.n_rs_seq > 0) straight into its cache cell, and fuses output scale and residual add
+    if (n_seqs == 1 && n_tokens >= 2 && is_folded && (!dynamic || taps_rev) &&
             ggml_is_contiguous(cur) && (!dynamic || ggml_is_contiguous(dynamic)) && !getenv("LLAMA_CONV_SPLIT_DISABLE")) {
         ggml_tensor * past2 = ggml_view_2d(ctx0, history, n_conv - 1, n_channels, history->nb[1], offset*history->nb[1]);
         ggml_tensor * cur2  = ggml_reshape_2d(ctx0, cur, n_channels, n_tokens);
@@ -391,6 +392,12 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
                 inp->mctx->get_head()*row_size + offset*(n_conv - 1)*ggml_element_size(state));
         const float out_scale = has_dynamic ? 1.0f/sqrtf(2*n_conv + 1) : 1.0f;
         ggml_tensor * out = ggml_ssm_conv_split_to(ctx0, past2, cur2, it->second, taps, residual, cell, out_scale);
+        if (cparams.n_rs_seq > 0) {
+            const int32_t kw = (int32_t) std::min<int64_t>(n_tokens, (int64_t) cparams.n_rs_seq + 1);
+            const uint64_t nb_sto_slot = (uint64_t) inp->mctx->get_size() * row_size;
+            out->op_params[1] = kw;
+            memcpy((int32_t *) out->op_params + 2, &nb_sto_slot, sizeof(nb_sto_slot));
+        }
         ggml_build_forward_expand(gf, out);
         return out;
     }
@@ -821,7 +828,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         }
 
         const auto & folded_map = static_cast<const llama_model_inkling2 &>(model).conv_folded;
-        const bool fuse_kv_norm = (is_swa || taps_rev) && n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+        const bool fuse_kv_norm = (is_swa || taps_rev) && n_tokens == 1 && ubatch.n_seqs == 1 &&
                 folded_map.count(layer.attn_k_conv) && folded_map.count(layer.attn_v_conv) && !getenv("LLAMA_CONV_STEP_DISABLE");
 
         const auto * inp_attn = inp->get_attn();
@@ -929,7 +936,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         // the first layer of each block starts a new residual stream, the other layers add it here
         const bool block_start = ip % hparams.attn_res_block_size == 0;
-        const bool fuse_attn_out_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+        const bool fuse_attn_out_conv = n_tokens == 1 && ubatch.n_seqs == 1 &&
                 (layer.wo->type == GGML_TYPE_Q8_0 || layer.wo->type == GGML_TYPE_IQ4_NL || layer.wo->type == GGML_TYPE_Q4_0) && layer.wo->ne[0] % 32 == 0 &&
                 (!loras || loras->empty()) && folded_map.count(layer.attn_post_conv) &&
                 (!hdmd || !hdmd->rot.count(layer.wo)) &&
@@ -1055,7 +1062,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query, layer.ffn_norm, hparams.f_norm_rms_eps), n_embd, n_tokens);
     }
 
-    const bool fuse_moe_conv = n_tokens == 1 && ubatch.n_seqs == 1 && cparams.n_rs_seq == 0 &&
+    const bool fuse_moe_conv = n_tokens == 1 && ubatch.n_seqs == 1 &&
             ffn_folded.count(layer.ffn_post_conv) && !getenv("LLAMA_CONV_STEP_DISABLE");
     ggml_tensor * moe_w = nullptr;
 
@@ -1122,7 +1129,9 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
     // lm_head
     const auto & m_ink = static_cast<const llama_model_inkling2 &>(model);
     const bool use_screen = m_ink.lm_head_sign && cur->ne[1] >= 1 && cur->ne[1] <= 8 &&
-            !cparams.embeddings && (!loras || loras->empty()) && !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
+            !cparams.embeddings && (!loras || loras->empty()) &&
+            (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
+            !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
     if (use_screen) {
         cur = ggml_lm_head_screen(ctx0, model.output, cur, m_ink.lm_head_sign, hparams.n_vocab_unpadded);
     } else {

@@ -1953,22 +1953,31 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * res  = op->src[4];
     const ggml_tensor * sto  = op->src[5];
 
+    const int32_t kw_raw = ggml_get_op_params_i32(op, 1);
+    const int32_t kw     = kw_raw > 0 ? kw_raw : 1;
+    uint64_t nb_sto_slot = 0;
+    if (kw > 1) {
+        memcpy(&nb_sto_slot, (const int32_t *) op->op_params + 2, sizeof(nb_sto_slot));
+    }
+
     ggml_metal_kargs_ssm_conv_split args = {
-        /*.n         =*/ (int32_t) cw->ne[0],
-        /*.d_inner   =*/ (int32_t) cw->ne[1],
-        /*.n_t       =*/ (int32_t) op->ne[1],
-        /*.per_h     =*/ taps ? (int32_t) (cw->ne[1]/taps->ne[1]) : 1,
-        /*.has_taps  =*/ taps != nullptr,
-        /*.has_res   =*/ res != nullptr,
-        /*.has_sto   =*/ sto != nullptr,
-        /*.out_scale =*/ ggml_get_op_params_f32(op, 0),
-        /*.nb_p1     =*/ past->nb[1],
-        /*.nb_x1     =*/ cur->nb[1],
-        /*.nb_c1     =*/ cw->nb[1],
-        /*.nb_t1     =*/ taps ? taps->nb[1] : 0,
-        /*.nb_t2     =*/ taps ? taps->nb[2] : 0,
-        /*.nb_r1     =*/ res ? res->nb[1] : 0,
-        /*.nb1       =*/ op->nb[1],
+        /*.n           =*/ (int32_t) cw->ne[0],
+        /*.d_inner     =*/ (int32_t) cw->ne[1],
+        /*.n_t         =*/ (int32_t) op->ne[1],
+        /*.per_h       =*/ taps ? (int32_t) (cw->ne[1]/taps->ne[1]) : 1,
+        /*.has_taps    =*/ taps != nullptr,
+        /*.has_res     =*/ res != nullptr,
+        /*.has_sto     =*/ sto != nullptr,
+        /*.kw          =*/ kw,
+        /*.out_scale   =*/ ggml_get_op_params_f32(op, 0),
+        /*.nb_p1       =*/ past->nb[1],
+        /*.nb_x1       =*/ cur->nb[1],
+        /*.nb_c1       =*/ cw->nb[1],
+        /*.nb_t1       =*/ taps ? taps->nb[1] : 0,
+        /*.nb_t2       =*/ taps ? taps->nb[2] : 0,
+        /*.nb_r1       =*/ res ? res->nb[1] : 0,
+        /*.nb1         =*/ op->nb[1],
+        /*.nb_sto_slot =*/ nb_sto_slot,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_ssm_conv_split(lib);

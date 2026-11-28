@@ -4702,6 +4702,10 @@ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
     ctx->set_embeddings(embeddings);
 }
 
+void llama_set_lm_head_argmax_only(llama_context * ctx, bool argmax_only) {
+    ctx->set_lm_head_argmax_only(argmax_only);
+}
+
 void llama_set_causal_attn(llama_context * ctx, bool causal_attn) {
     ctx->set_causal_attn(causal_attn);
 }

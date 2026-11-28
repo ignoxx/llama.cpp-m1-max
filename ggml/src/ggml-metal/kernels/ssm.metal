@@ -1589,12 +1589,14 @@ kernel void kernel_ssm_conv_split_f32(
     }
     ((device float *) (dst + t*args.nb1))[c] = sumf;
 
-    if (args.has_sto && t == 0) {
-        device float * st = (device float *) sto + c*(n - 1);
-        const int n_t = args.n_t;
-        for (int k = 0; k < n - 1; ++k) {
-            const int j = n_t + k;
-            st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+    if (args.has_sto) {
+        const int s = (args.n_t - 1) - t;
+        if (s < args.kw) {
+            device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*(n - 1);
+            for (int k = 0; k < n - 1; ++k) {
+                const int j = (t + 1) + k;
+                st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+            }
         }
     }
 }

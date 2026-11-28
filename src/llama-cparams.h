@@ -34,6 +34,7 @@ struct llama_cparams {
     float yarn_beta_slow;
 
     bool embeddings;
+    bool lm_head_argmax_only = false; // only argmax logits needed (enables screened LM head safely)
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;

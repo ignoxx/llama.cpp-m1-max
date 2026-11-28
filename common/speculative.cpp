@@ -1841,12 +1841,25 @@ struct dflash2_dcut_state {
         }
         uint32_t best_r  = cap;
         double   best_tp = -1.0;
-        for (uint32_t r = r_min; r <= cap; ++r) {
+        // quantize verify lengths to power-of-2 buckets {1,2,4,8,16} (plus cap) to align with Metal nt buckets and reduce graph rebuilds
+        static constexpr uint32_t buckets[] = { 1, 2, 4, 8, 16 };
+        for (uint32_t r : buckets) {
+            if (r < r_min || r > cap) {
+                continue;
+            }
             const double cost = std::max(1e-3, draft_ms + verify_ms[r - 1]);
             const double tp   = util[r - 1] / cost;
             if (tp > best_tp) {
                 best_tp = tp;
                 best_r  = r;
+            }
+        }
+        if (cap >= r_min) {
+            const double cost = std::max(1e-3, draft_ms + verify_ms[cap - 1]);
+            const double tp   = util[cap - 1] / cost;
+            if (tp > best_tp) {
+                best_tp = tp;
+                best_r  = cap;
             }
         }
         return best_r;
@@ -1900,7 +1913,7 @@ struct dflash2_dcut_state {
             const double err = std::clamp((pred - (double) acc) / (double) (verify_r - 1), -1.0, 1.0);
             gamma = std::clamp(gamma * std::exp(0.08 * err), 0.25, 4.0);
         }
-        if (verify_ms_obs > 0.5 && verify_ms_obs < 5000.0) {
+        if (draft_ms_obs > 0.0 && verify_ms_obs > 0.5 && verify_ms_obs < 5000.0) {
             const double step_speedup = (1.0 + (double) acc) * verify_ms[0] / std::max(1.0, draft_ms_obs + verify_ms_obs);
             ema_speedup = n_obs == 0 ? step_speedup : (0.75 * ema_speedup + 0.25 * step_speedup);
             ++n_obs;
@@ -2037,6 +2050,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             }
             if (dcut_enabled && skip_enabled && dcut[seq_id].skip_remaining > 0) {
                 --dcut[seq_id].skip_remaining;
+                // time the skipped n=1 target decode so verify_ms[0] is measured rather than extrapolated
+                t_draft_end_us[seq_id] = ggml_time_us();
+                last_draft_ms[seq_id]  = 0.0;
+                last_verify_ms[seq_id] = 0.0;
+                last_verify_r[seq_id]  = 1;
+                last_max_len[seq_id]   = 1;
+                last_confs[seq_id].clear();
+                pending_verify[seq_id] = true;
                 continue;
             }
 

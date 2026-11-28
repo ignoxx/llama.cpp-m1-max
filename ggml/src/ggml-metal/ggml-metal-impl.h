@@ -1057,14 +1057,16 @@ typedef struct {
     int32_t  has_taps;
     int32_t  has_res;
     int32_t  has_sto;
+    int32_t  kw;          // rollback slots to write (1..n_t)
     float    out_scale;
-    uint64_t nb_p1;    // past, per channel
-    uint64_t nb_x1;    // cur, per token
-    uint64_t nb_c1;    // weights, per channel
-    uint64_t nb_t1;    // taps, per head
-    uint64_t nb_t2;    //       per token
-    uint64_t nb_r1;    // residual, per token
-    uint64_t nb1;      // dst, per token
+    uint64_t nb_p1;       // past, per channel
+    uint64_t nb_x1;       // cur, per token
+    uint64_t nb_c1;       // weights, per channel
+    uint64_t nb_t1;       // taps, per head
+    uint64_t nb_t2;       //       per token
+    uint64_t nb_r1;       // residual, per token
+    uint64_t nb1;         // dst, per token
+    uint64_t nb_sto_slot; // byte stride between rollback slots in sto
 } ggml_metal_kargs_ssm_conv_split;
 
 typedef struct {

@@ -3870,10 +3870,14 @@ private:
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        int n_draft_cap = n_draft_max;
+                        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && llama_n_rs_seq(ctx_tgt) > 0) {
+                            n_draft_cap = std::min<int>(n_draft_cap, (int) llama_n_rs_seq(ctx_tgt));
+                        }
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
                             /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
+                            /* .n_max    = */ n_draft_cap,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
                             /* .id_last  = */ slot.sampled,
                             /* .prompt   = */ &slot.spec_prompt,
@@ -4655,6 +4659,21 @@ private:
         for (int i = off; i < off + batch.view.size(); ++i) {
             has_output |= batch.tokens[i].output;
         }
+
+        // only enable argmax-only LM_HEAD_SCREEN when every active output slot is purely greedy without grammar/logprobs/rejection
+        bool argmax_only = has_output;
+        if (argmax_only) {
+            for (const auto & slot : slots) {
+                if (slot.is_processing() && slot.i_batch >= 0 && slot.task) {
+                    const auto & p = slot.task->params;
+                    if (p.sampling.temp > 0.0f || !p.sampling.grammar.empty() || p.sampling.n_probs > 0 || slot.use_spec_rejection()) {
+                        argmax_only = false;
+                        break;
+                    }
+                }
+            }
+        }
+        llama_set_lm_head_argmax_only(ctx_tgt, argmax_only);
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
