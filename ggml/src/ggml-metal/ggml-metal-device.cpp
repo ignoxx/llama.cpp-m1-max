@@ -1497,12 +1497,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_situ(ggml_metal_library_t lib, const ggml_tensor * op) {
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL);
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0);
 
     char base[256];
     char name[256];
 
-    const int nsg = N_SG_IQ4_NL;
+    const bool is_q8 = op->src[0]->type == GGML_TYPE_Q8_0;
+    const int nsg = is_q8 ? 1 : N_SG_IQ4_NL;
 
     snprintf(base, 256, "kernel_mul_mv_id_situ_%s_f32", ggml_type_name(op->src[0]->type));
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
@@ -1522,10 +1523,45 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_situ(g
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = (N_R0_IQ4_NL_ID/2)*(16/N_LK_IQ4_NL_ID); // output rows per simdgroup
+    res.nr0  = is_q8 ? 2 : (N_R0_IQ4_NL_ID/2)*(16/N_LK_IQ4_NL_ID); // output rows per simdgroup
     res.nr1  = 1;
     res.nsg  = nsg;
-    res.smem = 32*sizeof(uint16_t);
+    res.smem = is_q8 ? 0 : 32*sizeof(uint16_t);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down_conv(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0);
+
+    char base[256];
+    char name[256];
+
+    const bool is_q8 = op->src[0]->type == GGML_TYPE_Q8_0;
+    const int nsg = is_q8 ? 1 : 2; // 288 TGs (576 sg = 24 sg/core) for IQ4_NL, 576 TGs for Q8_0
+
+    snprintf(base, 256, "kernel_moe_down_conv_%s_f32", ggml_type_name(op->src[0]->type));
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg,   FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, false, FC_MUL_MV + 5);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = is_q8 ? N_R0_Q8_0 : 2*(16/8); // 4 rows per simdgroup (576 sg total)
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = is_q8 ? 0 : 32*sizeof(uint16_t);
 
     return res;
 }

@@ -648,7 +648,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
 
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-            const int n_nodes_chunk = 256;
+            static int n_nodes_chunk = -1;
+            if (n_nodes_chunk < 0) {
+                const char * e = getenv("GGML_METAL_CHUNK_NODES");
+                n_nodes_chunk = (e && atoi(e) > 0) ? atoi(e) : 256;
+            }
 
             // GGML_METAL_TIMING=N: every N graphs print the average CPU encode time and GPU busy span per graph
             static int timing_n = -1;
