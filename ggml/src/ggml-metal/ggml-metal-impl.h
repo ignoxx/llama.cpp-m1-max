@@ -1055,6 +1055,10 @@ typedef struct {
     uint64_t nb_s1;
     uint64_t nb1;     // dst
     uint64_t nb2;
+    uint64_t nb_cw1;  // optional clip_w [n_rel, n_head]
+    uint64_t nb_t2;   // optional tau [1, 1, n_tokens]
+    float    clip_thresh; // > 0: fuse r * clip_w + L2 clip to clip_thresh
+    int32_t  has_tau;     // 1: also multiply clipped r by tau[t]
 } ggml_metal_kargs_rel_bias_table;
 
 typedef struct {

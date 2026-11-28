@@ -857,18 +857,28 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                                 : ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
         }
 
+        const bool fuse_rel_clip = ggml_is_contiguous(Rcur) && !getenv("LLAMA_REL_TABLE_UNFUSED") &&
+                !getenv("LLAMA_REL_CLIP_FUSE_DISABLE") && layer.attn_rel_clip &&
+                layer.attn_rel_clip->type == GGML_TYPE_F32 && hparams.f_relative_clip > 0.0f;
+
         Qcur = clip(Qcur, layer.attn_q_clip, hparams.f_qk_clip);
-        Rcur = clip(Rcur, layer.attn_rel_clip, hparams.f_relative_clip);
+        if (!fuse_rel_clip) {
+            Rcur = clip(Rcur, layer.attn_rel_clip, hparams.f_relative_clip);
+        }
 
         if (is_swa) {
             // expand Qcur and Rcur alongside Kcur and Vcur so all four run in one concurrent wave
             ggml_build_forward_expand(gf, Qcur);
-            ggml_build_forward_expand(gf, Rcur);
+            if (!fuse_rel_clip) {
+                ggml_build_forward_expand(gf, Rcur);
+            }
         }
 
         if (!is_swa) {
             Qcur = ggml_mul(ctx0, Qcur, tau);
-            Rcur = ggml_mul(ctx0, Rcur, tau);
+            if (!fuse_rel_clip) {
+                Rcur = ggml_mul(ctx0, Rcur, tau);
+            }
         }
 
         cb(Qcur, "Qcur", il);
@@ -885,6 +895,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 const int32_t * ab_ptr = is_swa ? &inp->active_bins_swa : &inp->active_bins;
                 static_assert(sizeof(ab_ptr) <= sizeof(table->op_params), "pointer must fit in op_params");
                 memcpy(table->op_params, &ab_ptr, sizeof(ab_ptr));
+            }
+            if (fuse_rel_clip) {
+                table->src[3] = layer.attn_rel_clip;
+                table->src[4] = is_swa ? nullptr : tau;
+                const float rclip = hparams.f_relative_clip;
+                memcpy(&table->op_params[2], &rclip, sizeof(rclip));
             }
         } else {
             table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);

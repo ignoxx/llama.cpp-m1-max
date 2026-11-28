@@ -1403,6 +1403,8 @@ kernel void kernel_rel_bias_table_f32(
         device const char * r,
         device const char * sinks,
         device       char * dst,
+        device const char * clip_w,
+        device const char * tau,
         threadgroup  float * shmem [[threadgroup(0)]],
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
@@ -1413,15 +1415,40 @@ kernel void kernel_rel_bias_table_f32(
     const int h0     = tgpig.y*args.n_head_tg;
     const int n_head = min(args.n_head_tg, args.n_head - h0);
 
-    // r of the heads of this threadgroup, then their sinks
+    // r of the heads of this threadgroup (optionally scaled by clip_w), then their sinks
+    const bool do_clip = args.clip_thresh > 0.0f;
     for (int i = tpitg.x; i < n_head*n_rel; i += ntg.x) {
         const int h = h0 + i / n_rel;
-        shmem[i] = ((device const float *) (r + h*args.nb_r1 + t*args.nb_r2))[i % n_rel];
+        const int k = i % n_rel;
+        float rv = ((device const float *) (r + h*args.nb_r1 + t*args.nb_r2))[k];
+        if (do_clip) {
+            rv *= ((device const float *) (clip_w + h*args.nb_cw1))[k];
+        }
+        shmem[i] = rv;
     }
     for (int h = tpitg.x; h < n_head; h += ntg.x) {
         shmem[n_head*n_rel + h] = *(device const float *) (sinks + (h0 + h)*args.nb_s0 + t*args.nb_s1);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (do_clip) {
+        if (tpitg.x < (ushort) n_head) {
+            const int h = (int) tpitg.x;
+            threadgroup float * rr = shmem + h*n_rel;
+            float ss = 0.0f;
+            for (int k = 0; k < n_rel; ++k) {
+                ss += rr[k]*rr[k];
+            }
+            float sc = args.clip_thresh / max(sqrt(ss), args.clip_thresh);
+            if (args.has_tau) {
+                sc *= *(device const float *) (tau + t*args.nb_t2);
+            }
+            for (int k = 0; k < n_rel; ++k) {
+                rr[k] *= sc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
     if (idx > args.n_active) {
         return;
