@@ -1407,7 +1407,7 @@ kernel void kernel_rel_bias_table_f32(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    const int b = tgpig.x*ntg.x + tpitg.x;
+    const int idx = tgpig.x*ntg.x + tpitg.x;
     const int t = tgpig.z;
     const int n_rel  = args.n_rel;
     const int h0     = tgpig.y*args.n_head_tg;
@@ -1423,11 +1423,12 @@ kernel void kernel_rel_bias_table_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (b >= args.n_bins) {
+    if (idx > args.n_active) {
         return;
     }
 
-    const bool pad = b == args.n_bins - 1;
+    const bool pad = idx == args.n_active;
+    const int  b   = pad ? (args.n_bins - 1) : idx;
     device const float * brow = (device const float *) (bias + (pad ? 0 : b)*args.nb_b1);
 
     if (n_rel == 16) {
@@ -1470,18 +1471,20 @@ kernel void kernel_rel_bias_table_tok_f32(
         uint3   tgpig[[threadgroup_position_in_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
-    const int b = tgpig.x*ntg.x + tpitg.x;
+    const int idx = tgpig.x*ntg.x + tpitg.x;
     const int h = tgpig.y;
     const int t = tgpig.z;
-    if (b >= args.n_bins) {
+    if (idx > args.n_active) {
         return;
     }
+    const bool pad = idx == args.n_active;
+    const int  b   = pad ? (args.n_bins - 1) : idx;
 
     device const float * rr = (device const float *) (r + h*args.nb_r1 + t*args.nb_r2);
     const float s = *(device const float *) (sinks + h*args.nb_s0 + t*args.nb_s1);
 
     float v = 0.0f;
-    if (b < args.n_bins - 1) {
+    if (!pad) {
         device const float * bb = (device const float *) (bias + b*args.nb_b1);
         if (args.n_rel % 4 == 0) {
             for (int k = 0; k < args.n_rel; k += 4) {

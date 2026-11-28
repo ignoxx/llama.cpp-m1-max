@@ -1436,6 +1436,15 @@ bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params)
 void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch) {
     const auto * attn_ctx = mctx->get_attn();
 
+    int32_t max_pos = 0;
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        if (ubatch->pos[i] > max_pos) {
+            max_pos = ubatch->pos[i];
+        }
+    }
+    active_bins     = std::min<int32_t>((int32_t) extent,     std::max<int32_t>(1, max_pos + 1));
+    active_bins_swa = std::min<int32_t>((int32_t) extent_swa, std::max<int32_t>(1, max_pos + 1));
+
     // base tensors may not be allocated if there are no non-SWA attention layers
     if (inp_attn->self_k_idxs && inp_attn->self_k_idxs->buffer) {
         attn_ctx->get_base()->set_input_k_idxs(inp_attn->self_k_idxs, ubatch);

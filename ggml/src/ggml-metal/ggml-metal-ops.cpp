@@ -2038,18 +2038,28 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
     const ggml_tensor * r     = op->src[1];
     const ggml_tensor * sinks = op->src[2];
 
+    const int32_t max_active = (int32_t) op->ne[0] - 1;
+    int32_t n_active = max_active;
+    const int32_t * ab_ptr = nullptr;
+    memcpy(&ab_ptr, op->op_params, sizeof(ab_ptr));
+    if (ab_ptr != nullptr && *ab_ptr > 0 && *ab_ptr < max_active) {
+        n_active = *ab_ptr;
+    }
+    const int32_t n_work = n_active + 1;
+
     ggml_metal_kargs_rel_bias_table args = {
-        /*.n_rel  =*/ (int32_t) bias->ne[0],
-        /*.n_bins =*/ (int32_t) op->ne[0],
-        /*.n_head =*/ (int32_t) op->ne[1],
+        /*.n_rel    =*/ (int32_t) bias->ne[0],
+        /*.n_bins   =*/ (int32_t) op->ne[0],
+        /*.n_active =*/ n_active,
+        /*.n_head   =*/ (int32_t) op->ne[1],
         /*.n_head_tg =*/ (int32_t) op->ne[1],
-        /*.nb_b1  =*/ bias->nb[1],
-        /*.nb_r1  =*/ r->nb[1],
-        /*.nb_r2  =*/ r->nb[2],
-        /*.nb_s0  =*/ sinks->nb[0],
-        /*.nb_s1  =*/ sinks->nb[1],
-        /*.nb1    =*/ op->nb[1],
-        /*.nb2    =*/ op->nb[2],
+        /*.nb_b1    =*/ bias->nb[1],
+        /*.nb_r1    =*/ r->nb[1],
+        /*.nb_r2    =*/ r->nb[2],
+        /*.nb_s0    =*/ sinks->nb[0],
+        /*.nb_s1    =*/ sinks->nb[1],
+        /*.nb1      =*/ op->nb[1],
+        /*.nb2      =*/ op->nb[2],
     };
 
     GGML_ASSERT(bias->ne[0] <= 32);
@@ -2071,7 +2081,7 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-        ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth_small - 1)/nth_small, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth_small, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_work + nth_small - 1)/nth_small, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth_small, 1, 1);
         return 1;
     }
 
@@ -2084,7 +2094,7 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(r),     2);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks), 3);
         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
-        ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, op->ne[1], op->ne[2], nth, 1, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_work + nth - 1)/nth, op->ne[1], op->ne[2], nth, 1, 1);
         return 1;
     }
 
@@ -2099,7 +2109,7 @@ int ggml_metal_op_rel_bias_table(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
     ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (op->ne[0] + nth - 1)/nth, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth, 1, 1);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (n_work + nth - 1)/nth, (op->ne[1] + args.n_head_tg - 1)/args.n_head_tg, op->ne[2], nth, 1, 1);
 
     return 1;
 }

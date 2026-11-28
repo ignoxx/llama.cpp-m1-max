@@ -823,6 +823,8 @@ public:
 
     const uint32_t extent;
     const uint32_t extent_swa;
+    int32_t active_bins     = 0; // dynamic upper bound <= extent (updated in set_input)
+    int32_t active_bins_swa = 0; // dynamic upper bound <= extent_swa (updated in set_input)
 
     const llama_cparams cparams;
 

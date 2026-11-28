@@ -881,6 +881,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         if (ggml_is_contiguous(Rcur) && !getenv("LLAMA_REL_TABLE_UNFUSED")) {
             // r on the bias table, the zero bin past the extent and the sink in one op
             table = ggml_rel_bias_table(ctx0, layer.attn_rel_bias, Rcur, sinks);
+            if (!getenv("LLAMA_REL_TRIM_DISABLE")) {
+                const int32_t * ab_ptr = is_swa ? &inp->active_bins_swa : &inp->active_bins;
+                static_assert(sizeof(ab_ptr) <= sizeof(table->op_params), "pointer must fit in op_params");
+                memcpy(table->op_params, &ab_ptr, sizeof(ab_ptr));
+            }
         } else {
             table = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
             table = ggml_sub(ctx0, table, ggml_view_3d(ctx0, sinks, 1, n_head, n_tokens, sinks->nb[0], sinks->nb[1], 0));
