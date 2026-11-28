@@ -1790,20 +1790,152 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
     }
 };
 
+// AngelSpec D-cut: online adaptive verification-length truncation for MoE targets
+// Maximizes expected tokens/sec: r* = argmax_r U(r) / (t_draft + t_verify(r))
+// where U(r) = 1 + sum_{k=1}^{r-1} prod_{j=1}^k c_j^gamma, 100% lossless (exact parity).
+struct dflash2_dcut_state {
+    static constexpr double default_ratios[8] = { 0.24, 0.37, 0.50, 0.62, 0.73, 0.83, 0.92, 1.00 };
+    bool   initialized = false;
+    double draft_ms    = 5.0;
+    double verify_ms[16];
+    double gamma       = 1.0;
+
+    dflash2_dcut_state() {
+        reset();
+    }
+
+    void reset() {
+        initialized = false;
+        draft_ms    = 5.0;
+        gamma       = 1.0;
+        const double base_8 = 100.0;
+        for (int i = 0; i < 16; ++i) {
+            const double ratio = i < 8 ? default_ratios[i] : (1.0 + 0.08 * (i - 7));
+            verify_ms[i] = base_8 * ratio;
+        }
+    }
+
+    uint32_t select_verify_len(const std::vector<float> & confs, uint32_t max_len, uint32_t r_min_in) const {
+        if (max_len <= 1) {
+            return max_len;
+        }
+        const uint32_t r_min = std::min(max_len, std::max<uint32_t>(1, r_min_in));
+        double surv[16];
+        double util[16];
+        surv[0] = 1.0;
+        util[0] = 1.0;
+        const uint32_t cap = std::min<uint32_t>(max_len, 16);
+        for (uint32_t k = 1; k < cap; ++k) {
+            const double c_raw = (k - 1 < confs.size()) ? (double) confs[k - 1] : 0.0;
+            const double c     = std::clamp(c_raw, 1e-6, 1.0);
+            surv[k] = surv[k - 1] * std::pow(c, gamma);
+            util[k] = util[k - 1] + surv[k];
+        }
+        uint32_t best_r  = cap;
+        double   best_tp = -1.0;
+        for (uint32_t r = r_min; r <= cap; ++r) {
+            const double cost = std::max(1e-3, draft_ms + verify_ms[r - 1]);
+            const double tp   = util[r - 1] / cost;
+            if (tp > best_tp) {
+                best_tp = tp;
+                best_r  = r;
+            }
+        }
+        return best_r;
+    }
+
+    void observe(double draft_ms_obs, uint32_t verify_r, double verify_ms_obs,
+                 const std::vector<float> & confs, uint32_t acc, uint32_t max_len) {
+        if (verify_r == 0 || verify_r > 16) {
+            return;
+        }
+        const size_t r_idx = verify_r - 1;
+        if (!initialized) {
+            initialized = true;
+            if (draft_ms_obs > 0.1 && draft_ms_obs < 1000.0) {
+                draft_ms = draft_ms_obs;
+            }
+            const double r_ref = r_idx < 8 ? default_ratios[r_idx] : (1.0 + 0.08 * (double) (r_idx - 7));
+            if (verify_ms_obs > 0.5 && verify_ms_obs < 5000.0) {
+                const size_t lim = std::min<size_t>(max_len, 16);
+                for (size_t j = 0; j < lim; ++j) {
+                    const double ratio = j < 8 ? default_ratios[j] : (1.0 + 0.08 * (double) (j - 7));
+                    verify_ms[j] = std::max(0.5, verify_ms_obs * (ratio / r_ref));
+                }
+            }
+        } else {
+            const double alpha = 0.25;
+            if (draft_ms_obs > 0.1 && draft_ms_obs < 1000.0) {
+                draft_ms = (1.0 - alpha) * draft_ms + alpha * draft_ms_obs;
+            }
+            if (verify_ms_obs > 0.5 && verify_ms_obs < 5000.0) {
+                verify_ms[r_idx] = (1.0 - alpha) * verify_ms[r_idx] + alpha * verify_ms_obs;
+                for (size_t j = r_idx + 1; j < 16; ++j) {
+                    if (verify_ms[j] < verify_ms[j - 1] + 0.5) {
+                        verify_ms[j] = verify_ms[j - 1] + 0.5;
+                    }
+                }
+                for (size_t j = r_idx; j > 0; --j) {
+                    if (verify_ms[j - 1] > verify_ms[j] - 0.5) {
+                        verify_ms[j - 1] = std::max(0.5, verify_ms[j] - 0.5);
+                    }
+                }
+            }
+        }
+        if (verify_r > 1 && acc + 1 <= verify_r) {
+            double s = 1.0, pred = 0.0;
+            for (size_t k = 0; k + 1 < verify_r && k < confs.size(); ++k) {
+                const double c = std::clamp((double) confs[k], 1e-6, 1.0);
+                s *= std::pow(c, gamma);
+                pred += s;
+            }
+            const double err = std::clamp((pred - (double) acc) / (double) (verify_r - 1), -1.0, 1.0);
+            gamma = std::clamp(gamma * std::exp(0.08 * err), 0.25, 4.0);
+        }
+    }
+};
+
 // DFlash2: walks the lattice of the selector over the top-k candidates of the block
 struct common_speculative_impl_draft_dflash2 final : public common_speculative_impl_draft_dflash {
     int32_t selector_top_k = 0;
+    bool    dcut_enabled   = true;
+    uint32_t dcut_r_min    = 1;
 
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // AngelSpec D-cut per-sequence state
+    std::vector<dflash2_dcut_state> dcut;
+    std::vector<int64_t>            t_draft_end_us;
+    std::vector<double>             last_draft_ms;
+    std::vector<double>             last_verify_ms;
+    std::vector<uint32_t>           last_verify_r;
+    std::vector<uint32_t>           last_max_len;
+    std::vector<std::vector<float>> last_confs;
+    std::vector<bool>               pending_verify;
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+        const char * env_dcut = getenv("LLAMA_DFLASH2_DCUT");
+        dcut_enabled = !env_dcut || atoi(env_dcut) != 0;
+        const char * env_rmin = getenv("LLAMA_DFLASH2_DCUT_RMIN");
+        if (env_rmin) {
+            dcut_r_min = (uint32_t) std::max(1, atoi(env_rmin));
+        }
+
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        dcut.resize(n_seq);
+        t_draft_end_us.assign(n_seq, 0);
+        last_draft_ms.assign(n_seq, 0.0);
+        last_verify_ms.assign(n_seq, 0.0);
+        last_verify_r.assign(n_seq, 0);
+        last_max_len.assign(n_seq, 0);
+        last_confs.resize(n_seq);
+        pending_verify.assign(n_seq, false);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1818,9 +1950,43 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            pending_verify[seq_id] = false;
+            last_verify_r[seq_id] = 0;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    bool process(const common_batch & batch_in) override {
+        if (dcut_enabled && batch_in.size() > 0) {
+            const int64_t t_now = ggml_time_us();
+            // capture target verify wall-clock time before DFlash2 feature injection runs
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (pending_verify[seq_id]) {
+                    const double vms = (t_now - t_draft_end_us[seq_id]) / 1000.0;
+                    last_verify_ms[seq_id] = vms;
+                    if (last_verify_r[seq_id] == 1) {
+                        // when D-cut picked r=1 (no draft tokens), accept() is not called for us
+                        dcut[seq_id].observe(last_draft_ms[seq_id], 1, vms, last_confs[seq_id], 0, last_max_len[seq_id]);
+                        pending_verify[seq_id] = false;
+                    }
+                }
+            }
+        }
+        return common_speculative_impl_draft_dflash::process(batch_in);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (dcut_enabled && seq_id >= 0 && seq_id < (llama_seq_id) n_seq && pending_verify[seq_id]) {
+            if (!is_other && last_verify_r[seq_id] > 1) {
+                const double vms = last_verify_ms[seq_id] > 0.0
+                    ? last_verify_ms[seq_id]
+                    : (ggml_time_us() - t_draft_end_us[seq_id]) / 1000.0;
+                dcut[seq_id].observe(last_draft_ms[seq_id], last_verify_r[seq_id], vms,
+                        last_confs[seq_id], n_accepted, last_max_len[seq_id]);
+            }
+            pending_verify[seq_id] = false;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1867,14 +2033,18 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+        const float * lattice = llama_get_embeddings_nextn(ctx_dft);
+        const int64_t t_drf_done = ggml_time_us();
+        const double  draft_ms   = (t_drf_done - t_drf) / 1000.0;
         if (g_dfprof.on) {
-            llama_get_embeddings_nextn(ctx_dft);
-            g_dfprof.drf_us += ggml_time_us() - t_drf;
+            g_dfprof.drf_us += t_drf_done - t_drf;
             if (++g_dfprof.drf_n % 200 == 0) {
                 fprintf(stderr, "dfprof: inject %.2f ms (%.1f rows), draft %.2f ms\n", g_dfprof.inj_us / 1e3 / std::max<int64_t>(1, g_dfprof.inj_n),
                         (double) g_dfprof.inj_rows / std::max<int64_t>(1, g_dfprof.inj_n), g_dfprof.drf_us / 1e3 / g_dfprof.drf_n);
             }
         }
+
+        const bool has_tail = n_embd_dec >= selector_top_k + selector_top_k * selector_top_k + 1 + selector_top_k;
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1887,7 +2057,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             auto & result = *dp.result;
 
-            const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
@@ -1904,6 +2073,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+            std::vector<float>   confs;
+            confs.reserve(n_block_tokens - 1);
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1913,19 +2084,48 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
-                    // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+
+                float conf_full = 1.0f;
+                if (dcut_enabled || params.p_min > 0.0f || sample) {
+                    // softmax(scores / temp) over top-k
                     probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    if (!dcut_enabled && params.p_min > 0.0f && 1.0f / sum < params.p_min) {
                         break;
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
+                    }
+                    if (dcut_enabled) {
+                        if (has_tail) {
+                            const int32_t tail_off = top_k + top_k * top_k;
+                            const double  p_sum    = std::clamp((double) row[tail_off], 1e-7, 1.0);
+                            const float * unary    = row + tail_off + 1;
+                            float u_max = unary[0];
+                            for (int32_t k = 1; k < top_k; ++k) {
+                                u_max = std::max(u_max, unary[k]);
+                            }
+                            double z_top16 = 0.0;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                z_top16 += std::exp((double) (unary[k] - u_max));
+                            }
+                            const double z_tail   = z_top16 * std::max(0.0, (1.0 / p_sum) - 1.0);
+                            const double tail_lse = z_tail > 0.0 ? ((double) u_max + std::log(z_tail)) : -1e30;
+                            const double s_max    = (double) scores[predecessor];
+                            const double m        = std::max(s_max, tail_lse);
+                            double sum_16 = 0.0;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                sum_16 += std::exp(((double) scores[k] - m) / temp);
+                            }
+                            const double tail_term = tail_lse > -1e20 ? std::exp((tail_lse - m) / temp) : 0.0;
+                            conf_full = (float) (std::exp((s_max - m) / temp) / (sum_16 + tail_term));
+                        } else {
+                            conf_full = probs[predecessor];
+                        }
                     }
                 }
                 if (sample) {
@@ -1951,6 +2151,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     for (int32_t k = 0; k < top_k; ++k) {
                         q.push_back({ (llama_token) row[k], scores[k], probs[k] });
                     }
+                    if (dcut_enabled) {
+                        conf_full = std::min(conf_full, probs[predecessor]);
+                    }
                 }
                 if (n_vocab_tgt > 0 && (llama_token) row[predecessor] >= n_vocab_tgt) {
                     if (sample) {
@@ -1959,6 +2162,26 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     break;
                 }
                 result.push_back((llama_token) row[predecessor]);
+                confs.push_back(conf_full);
+            }
+
+            if (dcut_enabled) {
+                const uint32_t max_len = 1 + (uint32_t) result.size();
+                const uint32_t r_star  = dcut[seq_id].select_verify_len(confs, max_len, dcut_r_min);
+                const size_t   keep    = r_star > 0 ? (size_t) (r_star - 1) : 0;
+                if (keep < result.size()) {
+                    result.resize(keep);
+                    if (sample && dp.result_q && dp.result_q->size() > keep) {
+                        dp.result_q->resize(keep);
+                    }
+                }
+                t_draft_end_us[seq_id] = ggml_time_us();
+                last_draft_ms[seq_id]  = draft_ms;
+                last_verify_ms[seq_id] = 0.0;
+                last_verify_r[seq_id]  = r_star;
+                last_max_len[seq_id]   = max_len;
+                last_confs[seq_id]     = std::move(confs);
+                pending_verify[seq_id] = true;
             }
 
             // experiment: DFLASH2_DUMP=<file> appends each cycle's pos0, anchor, chain and raw lattice rows (tree simulation)

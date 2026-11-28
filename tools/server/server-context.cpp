@@ -4723,16 +4723,28 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            // Tier 2B: skip expired draft-model prompt ingest when >3072 prompt tokens remain
+            // (DFlash2's 2048-token sliding window would evict these rows before generation starts)
+            bool skip_expired_draft_prefill = false;
+            if (!has_output && slots.size() == 1 && slots[0].state == SLOT_STATE_PROCESSING_PROMPT &&
+                    slots[0].task != nullptr && !getenv("LLAMA_PREFILL_TRIM_DISABLE")) {
+                const int64_t rem = (int64_t) slots[0].task->n_tokens() - (int64_t) slots[0].prompt.tokens.size();
+                if (rem > 3072) {
+                    skip_expired_draft_prefill = true;
+                }
+            }
+            if (!skip_expired_draft_prefill) {
+                bool ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
 
-            if (!ok) {
-                SRV_ERR("%s", "failed to process speculative batch\n");
+                if (!ok) {
+                    SRV_ERR("%s", "failed to process speculative batch\n");
 
-                // TODO: handle error
-                throw std::runtime_error("failed to process speculative batch");
+                    // TODO: handle error
+                    throw std::runtime_error("failed to process speculative batch");
+                }
             }
         }
 

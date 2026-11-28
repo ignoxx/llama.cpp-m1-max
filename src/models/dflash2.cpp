@@ -137,12 +137,25 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
+    const bool    emit_tail  = n_embd >= row_used + 1 + top_k;
+    const int64_t row_total  = emit_tail ? row_used + 1 + top_k : row_used;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+
+    ggml_tensor * psum_blk = nullptr;
+    if (emit_tail) {
+        // full-vocab softmax sum over top-k candidates so CPU can reconstruct exact tail_lse for AngelSpec D-cut
+        ggml_tensor * probs_full = ggml_soft_max(ctx0, res->t_logits);
+        ggml_tensor * probs_rows = ggml_reshape_3d(ctx0, probs_full, 1, res->t_logits->ne[0], n_tokens);
+        ggml_tensor * probs_topk = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, probs_rows, candidates), top_k, n_tokens);
+        ggml_tensor * probs_sum  = ggml_sum_rows(ctx0, probs_topk);
+        psum_blk = ggml_reshape_3d(ctx0, probs_sum, 1, tokens_per_block, n_blocks);
+    }
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
@@ -185,7 +198,13 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         ggml_tensor * row = ggml_concat(ctx0,
                 ggml_cast(ctx0, cand_run, GGML_TYPE_F32),
                 ggml_reshape_3d(ctx0, score, top_k * top_k, n_pos, n_blocks), 0);
-        return ggml_pad(ctx0, row, n_embd - row_used, 0, 0, 0);
+        if (emit_tail) {
+            ggml_tensor * psum_run = ggml_cont(ctx0, ggml_view_3d(ctx0, psum_blk, 1, n_pos, n_blocks,
+                        psum_blk->nb[1], psum_blk->nb[2], beg_pos * psum_blk->nb[1]));
+            row = ggml_concat(ctx0, row, psum_run, 0);
+            row = ggml_concat(ctx0, row, unary_run, 0);
+        }
+        return ggml_pad(ctx0, row, n_embd - row_total, 0, 0, 0);
     };
 
     ggml_tensor * packed = ggml_fill(ctx0,

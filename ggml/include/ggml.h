@@ -2437,11 +2437,29 @@ extern "C" {
             struct ggml_tensor  * norm_w,
             float                 norm_eps);
 
+    // ggml_gate_mix_norm fused with F16 gain_forget mat-mul: w_gf [rank, 2*ne0, nw2], gate [rank, ne1, ne2]
+    GGML_API struct ggml_tensor * ggml_gate_mix_norm_mm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * w_gf,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * norm_w,
+            float                 norm_eps);
+
     // [rms_norm(cur[:, t, i % cur->ne[2]]); rms_norm(msg[:, t, i])] -> [2*ne0, ne1, ne2]
     GGML_API struct ggml_tensor * ggml_rms_norm_pair(
             struct ggml_context * ctx,
             struct ggml_tensor  * cur,
             struct ggml_tensor  * msg,
+            float                 eps);
+
+    // ggml_rms_norm_pair fused with F16 mat-mul w [2*ne0, rank, nw2] -> [rank, ne1, ne2]
+    GGML_API struct ggml_tensor * ggml_rms_norm_pair_mm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * msg,
+            struct ggml_tensor  * w,
             float                 eps);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
@@ -2476,17 +2494,19 @@ extern "C" {
             struct ggml_tensor  * residual,
             struct ggml_tensor  * state_out);
 
-    // ggml_ssm_conv_step_to fused with per-head norm on output y:
+    // ggml_ssm_conv_step_to fused with optional per-head dynamic taps + out_scale + per-head norm on output y:
     // norm_mode == 1: L2 clip (y * min(1, norm_param / |y|)); norm_mode == 2: RMS norm (eps = norm_param)
     GGML_API struct ggml_tensor * ggml_ssm_conv_step_norm_to(
             struct ggml_context * ctx,
             struct ggml_tensor  * past,
             struct ggml_tensor  * cur,
             struct ggml_tensor  * c,
+            struct ggml_tensor  * dynamic,
             struct ggml_tensor  * state_out,
             int32_t               head_dim,
             int32_t               norm_mode,
-            float                 norm_param);
+            float                 norm_param,
+            float                 out_scale);
 
     GGML_API struct ggml_tensor * ggml_ssm_conv(
             struct ggml_context * ctx,

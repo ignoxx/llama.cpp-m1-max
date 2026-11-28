@@ -778,6 +778,7 @@ kernel void kernel_ssm_conv_step_norm_f32(
     device const float * x_row = (device const float *) (cur + s*args.nb_x1);
     device       float * y_row = (device       float *) (dst + s*args.nb1);
     device       float * st_base = args.has_sto ? (device float *) (sto + s*args.nb_s1) : y_row + args.d_inner;
+    device const float * dyn = args.has_res ? (device const float *) (res + s*args.nb_r1) + h*n : nullptr;
 
     float reg[4];
     const bool use_reg = hd <= ntg*4;
@@ -790,10 +791,18 @@ kernel void kernel_ssm_conv_step_norm_f32(
         const float x = x_row[r];
 
         float sumf = 0.0f;
-        for (int k = 0; k < n - 1; ++k) {
-            sumf += p[k]*cw[k];
+        if (dyn) {
+            for (int k = 0; k < n - 1; ++k) {
+                sumf += p[k]*(cw[k] + dyn[k]);
+            }
+            sumf += x*(cw[n - 1] + dyn[n - 1]);
+            sumf *= args.out_scale;
+        } else {
+            for (int k = 0; k < n - 1; ++k) {
+                sumf += p[k]*cw[k];
+            }
+            sumf += x*cw[n - 1];
         }
-        sumf += x*cw[n - 1];
 
         device float * st = st_base + r*(n - 1);
         for (int k = 0; k < n - 2; ++k) {
@@ -857,6 +866,90 @@ kernel void kernel_gate_mix_f32(
         const float tf = precise::tanh(fr[i]);
         const float tg = precise::tanh(gr[i]);
         d[i] = (c[i] - tf*c[i]) + tg*m[i];
+    }
+}
+
+// ggml_gate_mix_norm_mm: fused F16 gain_forget mat-vec + tanh + gate_mix + RMSNorm * norm_w
+// One threadgroup per (token, slice), nth = 256, caches tiny gate [rank] in shmem.
+kernel void kernel_gate_mix_norm_mm_f16(
+        constant ggml_metal_kargs_gate_mix & args,
+        device const char * cur,
+        device const char * msg,
+        device const char * w_gf,
+        device const char * gate,
+        device       char * dst,
+        device const char * norm_w,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]],
+        ushort    nsg[[simdgroups_per_threadgroup]]) {
+    const int i1   = tgpig.x;
+    const int i2   = tgpig.y;
+    const int ne0  = args.ne0;
+    const int rank = args.rank;
+    const int r4   = rank >> 2;
+    const int ntg  = ntg3.x;
+
+    device const float * g_in = (device const float *) (gate + i1*args.nb1[3] + i2*args.nb2[3]);
+    for (int i = tiitg; i < rank; i += ntg) {
+        shmem[i] = g_in[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup const float4 * sh_g = (threadgroup const float4 *) shmem;
+    threadgroup float * sh_ss = shmem + rank;
+
+    device const float * c  = (device const float *) (cur + i1*args.nb1[0] + (i2 % args.nc2)*args.nb2[0]);
+    device const float * m  = (device const float *) (msg + i1*args.nb1[1] + i2*args.nb2[1]);
+    device       float * d  = (device       float *) (dst + i1*args.nb1[4] + i2*args.nb2[4]);
+    device const float * nw = (device const float *) (norm_w + (i2 % args.nw1)*args.nb_w1);
+    device const char  * ws = w_gf + (uint64_t)(i2 % args.nwg2) * args.nb2[2];
+
+    float reg[12];
+    const bool use_reg = ne0 <= ntg*12;
+    float ss = 0.0f;
+    int k = 0;
+    for (int i = tiitg; i < ne0; i += ntg, ++k) {
+        device const half4 * wg = (device const half4 *) (ws + (uint64_t)i * args.nb1[2]);
+        device const half4 * wf = (device const half4 *) (ws + (uint64_t)(ne0 + i) * args.nb1[2]);
+        float dg = 0.0f;
+        float df = 0.0f;
+        for (int r = 0; r < r4; ++r) {
+            const float4 gv = sh_g[r];
+            dg += dot(float4(wg[r]), gv);
+            df += dot(float4(wf[r]), gv);
+        }
+        const float tf = tanh(clamp(df, -10.0f, 10.0f));
+        const float tg = tanh(clamp(dg, -10.0f, 10.0f));
+        const float ci = c[i];
+        const float v  = (ci - tf*ci) + tg*m[i];
+        ss += v*v;
+        if (use_reg) {
+            reg[k] = v;
+        } else {
+            d[i] = v;
+        }
+    }
+
+    ss = simd_sum(ss);
+    if (tiisg == 0) {
+        sh_ss[sgitg] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot_ss = 0.0f;
+    for (int s = 0; s < nsg; ++s) {
+        tot_ss += sh_ss[s];
+    }
+    const float r_scale = rsqrt(tot_ss/ne0 + args.eps);
+
+    k = 0;
+    for (int i = tiitg; i < ne0; i += ntg, ++k) {
+        const float v = use_reg ? reg[k] : d[i];
+        d[i] = v*r_scale*nw[i];
     }
 }
 
@@ -961,6 +1054,80 @@ kernel void kernel_gate_mix_norm_f32(
     for (int i = tiitg; i < ne0; i += ntg, ++k) {
         const float v = use_reg ? reg[k] : d[i];
         d[i] = (v*r_scale)*nw[i];
+    }
+}
+
+// ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
+// tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
+kernel void kernel_rms_norm_pair_mm_f16(
+        constant ggml_metal_kargs_rms_norm_pair & args,
+        device const char * cur,
+        device const char * msg,
+        device const char * w,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]],
+        ushort    nsg[[simdgroups_per_threadgroup]]) {
+    const int i1  = tgpig.x;
+    const int i2  = tgpig.y;
+    const int ne0 = args.ne0;
+    const int n4  = ne0 >> 2;
+    const int ntg = ntg3.x;
+
+    device const float4 * c4 = (device const float4 *) (cur + i1*args.nb_c1 + (i2 % args.nc2)*args.nb_c2);
+    device const float4 * m4 = (device const float4 *) (msg + i1*args.nb_m1 + i2*args.nb_m2);
+
+    float ss_c = 0.0f;
+    float ss_m = 0.0f;
+    for (int i = tiitg; i < n4; i += ntg) {
+        const float4 vc = c4[i];
+        const float4 vm = m4[i];
+        ss_c += dot(vc, vc);
+        ss_m += dot(vm, vm);
+    }
+
+    ss_c = simd_sum(ss_c);
+    ss_m = simd_sum(ss_m);
+    if (tiisg == 0) {
+        shmem[sgitg]     = ss_c;
+        shmem[8 + sgitg] = ss_m;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float tot_c = 0.0f;
+    float tot_m = 0.0f;
+    for (int s = 0; s < nsg; ++s) {
+        tot_c += shmem[s];
+        tot_m += shmem[8 + s];
+    }
+    const float r_c = rsqrt(tot_c/ne0 + args.eps);
+    const float r_m = rsqrt(tot_m/ne0 + args.eps);
+
+    const int row = (int) tgpig.z * 4 + (int) sgitg;
+    if (row >= args.rank) {
+        return;
+    }
+
+    const uint64_t w_off = (uint64_t)(i2 % args.nw2) * args.nb_w2 + (uint64_t)row * args.nb_w1;
+    device const half4 * wc = (device const half4 *) (w + w_off);
+    device const half4 * wm = wc + n4;
+
+    float acc_c = 0.0f;
+    float acc_m = 0.0f;
+    for (int i = tiisg; i < n4; i += 32) {
+        acc_c += dot(c4[i], float4(wc[i]));
+        acc_m += dot(m4[i], float4(wm[i]));
+    }
+
+    const float dc = simd_sum(acc_c);
+    const float dm = simd_sum(acc_m);
+    if (tiisg == 0) {
+        device float * d = (device float *) (dst + i1*args.nb1 + i2*args.nb2);
+        d[row] = dc*r_c + dm*r_m;
     }
 }
 

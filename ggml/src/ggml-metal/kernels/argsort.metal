@@ -504,6 +504,7 @@ kernel void kernel_topk_moe_f32(
     }
 
     float wt_sum = 0.0f;
+    float top1_val = 0.0f;
 
     for (int k = 0; k < top_k; ++k) {
         float best_val  = -INFINITY;
@@ -531,6 +532,10 @@ kernel void kernel_topk_moe_f32(
             }
         }
 
+        if (k == 0) {
+            top1_val = best_val;
+        }
+
         if ((best_expert & 31) == lane) {
             wt[best_expert / 32] = -INFINITY;
             if (FC_topk_moe_pbias) {
@@ -538,14 +543,18 @@ kernel void kernel_topk_moe_f32(
             }
         }
 
+        const bool pruned = args.prune_ratio > 0.0f && k >= args.prune_min_k && best_val < args.prune_ratio * top1_val;
+        const float keep_val = pruned ? 0.0f : best_val;
+
         if ((k & 31) == lane) {
-            output_weights[k / 32] = best_val;
+            output_weights[k / 32] = keep_val;
         }
 
         if ((best_expert & 31) == lane) {
-            ids_row[k] = best_expert;
+            // Only emit id=-1 on mul_mv_id decode/verify path (ne01 <= 8); keep valid id with 0 weight for mul_mm_id prefill/PPL
+            ids_row[k] = (pruned && args.ne01 <= 8) ? -1 : best_expert;
             if (FC_topk_moe_with_norm) {
-                wt_sum += best_val;
+                wt_sum += keep_val;
             }
         }
     }

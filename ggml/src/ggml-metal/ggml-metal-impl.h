@@ -1062,9 +1062,11 @@ typedef struct {
     int32_t  nc2;    // cur->ne[2] (1 or ne2)
     int32_t  nw1;    // norm_w->ne[1] (1 or ne2)
     float    eps;    // norm eps
-    uint64_t nb1[5]; // cur, msg, g, f, dst
+    uint64_t nb1[5]; // cur, msg, g(or w_gf), f(or gate), dst
     uint64_t nb2[5];
     uint64_t nb_w1;  // norm_w stride
+    int32_t  rank;   // gate->ne[0] when fused with F16 gain_forget mat-mul
+    int32_t  nwg2;   // w_gf->ne[2] (1 or ne2)
 } ggml_metal_kargs_gate_mix;
 
 typedef struct {
@@ -1077,6 +1079,10 @@ typedef struct {
     uint64_t nb_m2;
     uint64_t nb1;
     uint64_t nb2;
+    int32_t  rank;   // w->ne[1] when fused with F16 mat-mul
+    int32_t  nw2;    // w->ne[2] (1 or ne2)
+    uint64_t nb_w1;
+    uint64_t nb_w2;
 } ggml_metal_kargs_rms_norm_pair;
 
 typedef struct {
@@ -1088,8 +1094,8 @@ typedef struct {
     uint64_t nb_x2;      // cur stride per seq if n_exp>1
     uint64_t nb_c1;      // weights, per channel
     uint64_t nb1;        // dst, per seq
-    int32_t  has_res;    // add the residual to y
-    uint64_t nb_r1;      // residual, per seq
+    int32_t  has_res;    // add the residual to y (or dynamic taps when norm_mode != 0)
+    uint64_t nb_r1;      // residual / dynamic taps, per seq
     int32_t  has_sto;    // write the next past to the state_out buffer instead of after y
     uint64_t nb_s1;      // state_out, per seq
     int32_t  n_exp;      // >1: fuse MoE weighted sum over src1 [d_inner, n_exp, n_seqs] with moe_w
@@ -1097,6 +1103,7 @@ typedef struct {
     int32_t  head_dim;   // per-head norm dim (when norm_mode != 0)
     int32_t  norm_mode;  // 0: none, 1: L2 clip (threshold=norm_param), 2: RMS norm (eps=norm_param)
     float    norm_param;
+    float    out_scale;  // scale applied to conv output before norm (when norm_mode != 0)
 } ggml_metal_kargs_ssm_conv_step;
 
 typedef struct {
@@ -1451,6 +1458,8 @@ typedef struct {
     float    clamp;
     float    bias;
     float    scale;
+    float    prune_ratio; // opt-in dynamic threshold: drop expert k >= prune_min_k if w_k < prune_ratio * w_0
+    int32_t  prune_min_k;
 } ggml_metal_kargs_topk_moe;
 
 typedef struct {

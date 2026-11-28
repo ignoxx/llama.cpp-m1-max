@@ -5876,6 +5876,33 @@ struct ggml_tensor * ggml_gate_mix_norm(
     return result;
 }
 
+struct ggml_tensor * ggml_gate_mix_norm_mm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        struct ggml_tensor  * w_gf,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * norm_w,
+        float                 norm_eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 && w_gf->type == GGML_TYPE_F16 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(norm_w != NULL && norm_w->type == GGML_TYPE_F32 && norm_w->ne[0] == msg->ne[0] && (norm_w->ne[1] == msg->ne[2] || norm_w->ne[1] == 1));
+    GGML_ASSERT(cur->ne[0] == msg->ne[0] && cur->ne[1] == msg->ne[1] && (cur->ne[2] == msg->ne[2] || cur->ne[2] == 1));
+    GGML_ASSERT(w_gf->ne[0] == gate->ne[0] && w_gf->ne[1] == 2*msg->ne[0] && (w_gf->ne[2] == msg->ne[2] || w_gf->ne[2] == 1));
+    GGML_ASSERT(gate->ne[1] == msg->ne[1] && gate->ne[2] == msg->ne[2]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, msg->ne[0], msg->ne[1], msg->ne[2]);
+    ggml_set_op_params_f32(result, 0, norm_eps);
+
+    result->op     = GGML_OP_GATE_MIX;
+    result->src[0] = cur;
+    result->src[1] = msg;
+    result->src[2] = w_gf;
+    result->src[3] = gate;
+    result->src[4] = norm_w;
+
+    return result;
+}
+
 // ggml_rms_norm_pair
 
 struct ggml_tensor * ggml_rms_norm_pair(
@@ -5894,6 +5921,29 @@ struct ggml_tensor * ggml_rms_norm_pair(
     result->op     = GGML_OP_RMS_NORM_PAIR;
     result->src[0] = cur;
     result->src[1] = msg;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_rms_norm_pair_mm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * msg,
+        struct ggml_tensor  * w,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && msg->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F16);
+    GGML_ASSERT(cur->nb[0] == sizeof(float) && msg->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] == msg->ne[0] && cur->ne[1] == msg->ne[1] && (cur->ne[2] == msg->ne[2] || cur->ne[2] == 1) && cur->ne[3] == 1 && msg->ne[3] == 1);
+    GGML_ASSERT(w->ne[0] == 2*msg->ne[0] && (w->ne[2] == msg->ne[2] || w->ne[2] == 1) && w->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, w->ne[1], msg->ne[1], msg->ne[2]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_RMS_NORM_PAIR;
+    result->src[0] = cur;
+    result->src[1] = msg;
+    result->src[2] = w;
 
     return result;
 }
@@ -5997,16 +6047,24 @@ struct ggml_tensor * ggml_ssm_conv_step_norm_to(
         struct ggml_tensor  * past,
         struct ggml_tensor  * cur,
         struct ggml_tensor  * c,
+        struct ggml_tensor  * dynamic,
         struct ggml_tensor  * state_out,
         int32_t               head_dim,
         int32_t               norm_mode,
-        float                 norm_param) {
+        float                 norm_param,
+        float                 out_scale) {
     GGML_ASSERT(norm_mode == 1 || norm_mode == 2);
     GGML_ASSERT(head_dim > 0 && c->ne[1] % head_dim == 0);
     struct ggml_tensor * result = ggml_ssm_conv_step_to(ctx, past, cur, c, NULL, state_out);
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && dynamic->nb[0] == sizeof(float));
+        GGML_ASSERT(dynamic->ne[0] == c->ne[0]*(c->ne[1]/head_dim) && ggml_nrows(dynamic) == past->ne[2]);
+        result->src[3] = dynamic;
+    }
     ggml_set_op_params_i32(result, 0, head_dim);
     ggml_set_op_params_i32(result, 1, norm_mode);
     ggml_set_op_params_f32(result, 2, norm_param);
+    ggml_set_op_params_f32(result, 3, out_scale);
     return result;
 }
 

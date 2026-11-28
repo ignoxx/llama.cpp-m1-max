@@ -622,8 +622,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_table(g
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix(ggml_metal_library_t lib, bool has_norm) {
-    const char * name = has_norm ? "kernel_gate_mix_norm_f32" : "kernel_gate_mix_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix(ggml_metal_library_t lib, bool has_norm, bool has_mm) {
+    const char * name = has_mm ? "kernel_gate_mix_norm_mm_f16"
+                               : (has_norm ? "kernel_gate_mix_norm_f32" : "kernel_gate_mix_f32");
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -633,8 +634,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix(ggml_me
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair(ggml_metal_library_t lib) {
-    const char * name = "kernel_rms_norm_pair_f32";
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair(ggml_metal_library_t lib, bool has_mm) {
+    const char * name = has_mm ? "kernel_rms_norm_pair_mm_f16" : "kernel_rms_norm_pair_f32";
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
