@@ -559,21 +559,24 @@ void kernel_mul_mv_q8_0_f32_impl(
 
     device const float * yb = y + ib0*QK8_0 + il*NQ;
 
-    // each thread in a SIMD group deals with NQ quants at a time
+    // each thread in a SIMD group deals with NQ=8 quants at a time via 64-bit short4 loads + half4 ALU
     for (int ib = ib0; ib < nb; ib += NSG*NQ) {
-        for (short i = 0; i < NQ; ++i) {
-            yl[i] = yb[i];
+        device const float4 * yb4 = (device const float4 *) yb;
+        const half4 y0 = half4(yb4[0]);
+        const half4 y1 = half4(yb4[1]);
+
+        short4 sv[NR0];
+        half   dd[NR0];
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            sv[row] = *(device const short4 *) (ax[row][ib].qs + il*NQ);
+            dd[row] = ax[row][ib].d;
         }
 
-        for (short row = 0; row < NR0; row++) {
-            device const int8_t * qs = ax[row][ib].qs + il*NQ;
-
-            float sumq = 0.f;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                sumq += qs[i] * yl[i];
-            }
-
-            sumf[row] += sumq*ax[row][ib].d;
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const char4 q0 = as_type<char4>(sv[row].xy);
+            const char4 q1 = as_type<char4>(sv[row].zw);
+            const half4 p  = half4(q0) * y0 + half4(q1) * y1;
+            sumf[row] += float(dd[row]) * ((float(p.x) + float(p.y)) + (float(p.z) + float(p.w)));
         }
 
         yb += NSG*NQ*QK8_0;
@@ -3074,21 +3077,27 @@ kernel void kernel_attn_out_conv_q8_0(
     const short il = tiisg % (NW / NQ);
     const int ib0  = sgitg * NQ + ix;
 
-    float yl[NQ];
     device const float * yb = y + ib0 * QK8_0 + il * NQ;
     device const float * gb = (device const float *) gate + ib0 * QK8_0 + il * NQ;
 
     for (int ib = ib0; ib < nb; ib += NSG * NQ) {
-        FOR_UNROLL (short i = 0; i < NQ; ++i) {
-            yl[i] = yb[i] / (1.0f + fast::exp(-gb[i]));
-        }
+        device const float4 * yb4 = (device const float4 *) yb;
+        device const float4 * gb4 = (device const float4 *) gb;
+        const half4 y0 = half4(yb4[0] / (1.0f + fast::exp(-gb4[0])));
+        const half4 y1 = half4(yb4[1] / (1.0f + fast::exp(-gb4[1])));
+
+        short4 sv[NR0];
+        half   dd[NR0];
         FOR_UNROLL (short row = 0; row < NR0; ++row) {
-            device const int8_t * qs = ax[row][ib].qs + il * NQ;
-            float sumq = 0.f;
-            FOR_UNROLL (short i = 0; i < NQ; ++i) {
-                sumq += qs[i] * yl[i];
-            }
-            sumf[row] += sumq * float(ax[row][ib].d);
+            sv[row] = *(device const short4 *) (ax[row][ib].qs + il * NQ);
+            dd[row] = ax[row][ib].d;
+        }
+
+        FOR_UNROLL (short row = 0; row < NR0; ++row) {
+            const char4 q0 = as_type<char4>(sv[row].xy);
+            const char4 q1 = as_type<char4>(sv[row].zw);
+            const half4 p  = half4(q0) * y0 + half4(q1) * y1;
+            sumf[row] += float(dd[row]) * ((float(p.x) + float(p.y)) + (float(p.z) + float(p.w)));
         }
         yb += NSG * NQ * QK8_0;
         gb += NSG * NQ * QK8_0;
