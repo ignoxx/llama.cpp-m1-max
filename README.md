@@ -1,8 +1,8 @@
 # llama.cpp — Apple M1 Max (32 GB / 24-Core GPU) Edition
 
-> **Custom Metal-fused `llama.cpp` fork** tailored for **MacBook Pro 14" Apple M1 Max (24-core GPU, 32 GB unified memory, 400 GB/s bandwidth, 48 MB SLC)**.
+> **Custom Metal-fused `llama.cpp` fork** tuned for **Inkling 2 Mini** on a **MacBook Pro 14" Apple M1 Max (24-core GPU, 32 GB unified memory, 400 GB/s, 48 MB SLC)**.
 >
-> All optimizations are **100% lossless** (exact same model weights and quantization — no quant reduction).
+> Default-on optimizations are **lossless**: same weights and quantization, identical perplexity (`PPL = 8.5911`), and 1,600/1,600 bit-exact greedy tokens against the unfused path. Lossy options (MoE pruning, Hadamard quantization) are opt-in only.
 
 ## Target Machine
 
@@ -11,29 +11,48 @@
 | **Chip** | Apple M1 Max (`MTLGPUFamilyApple7`) |
 | **GPU** | 24-core GPU (48 MB System-Level Cache) |
 | **Memory** | 32 GB Unified Memory (400 GB/s) |
-| **Primary Workload** | Local long-context inference (up to 128K ctx) & speculative decoding (DFlash2 / Inkling 2 Mini IQ4_NL) |
+| **Primary Workload** | Long-running, long-context inference (up to 128K ctx) with speculative decoding (DFlash2 draft) |
 
-## Performance Highlights (Inkling 2 Mini `IQ4_NL`, `-fa 1 -lm mlock`)
+## Performance (Inkling 2 Mini, `-fa 1 -ngl 99 -lm mlock`)
 
-| Benchmark | Pre-tuning Fork (`115b307eb`) | This Engine (`main`) | Gain |
+| Benchmark | Stock `llama.cpp` | Pre-tuning fork (`115b307eb`) | This fork (`main`) |
 |---|---:|---:|---:|
-| **Metal dispatches / decode token** | 2,028 | **1,411** | **-30.4%** (-617 dispatches) |
-| **Short-ctx decode (`tg128`)** | 43.72 t/s | **46.8+ t/s** | **+7.1%** |
-| **Speculative verify (`pp2`)** | 56.15 t/s | **66.0 t/s** | **+17.5%** |
-| **Speculative verify (`pp4`)** | 86.27 t/s | **92.1 t/s** | **+6.8%** |
-| **Speculative verify (`pp8`)** | 110.45 t/s | **117.7 t/s** | **+6.6%** |
-| **Long-ctx decode (`tg64 @ 32K`, f16 KV)** | 33.58 t/s | **36.64 t/s** | **+9.1%** |
-| **Long-ctx verify (`pp8 @ 32K`, f16 KV)** | 84.27 t/s | **88.47 t/s** | **+5.0%** |
+| **Short-ctx decode (`tg64`, IQ4_NL experts + Q8_0 dense)** | 20.1 t/s | 43.7 t/s | **49.3 t/s** |
+| **Short-ctx decode (`tg64`, full IQ4_NL, 14.56 GiB)** | — | — | **50.1 t/s** |
+| **DFlash2 speculative decode, code prompt** | — | — | **56.2 t/s** |
+| **Long-ctx decode (`tg64 @ 32K`, f16 KV)** | — | 33.6 t/s | **36.6 t/s** ¹ |
+| **Long-ctx verify (`pp8 @ 32K`, f16 KV)** | — | 84.3 t/s | **88.5 t/s** ¹ |
 
-## Key Custom Metal & Graph Optimizations
+¹ Measured at `b2ab871a8`. Not re-measured since; later commits only add work-saving changes on these paths.
 
-- **Fused `MUL_MAT_ID (IQ4_NL) + GLU (SITU)`** (`kernel_mul_mv_id_situ_iq4_nl_f32`): pairs `(gate, up)` rows in a single pass, halves `src1` activation loads, eliminates the `[2304, 8, n_tok]` intermediate round-trip, and removes 43 dispatches/barriers per token.
-- **Load-time stacked `attn_qgrs` projection**: concatenates `wq + wqkv_gate + attn_rel + attn_sink_proj` (`Q8_0`) at model load and slices zero-copy strided views (-144 dispatches/tok).
-- **Fused `UNARY (sigmoid) + MUL`** (`GGML_METAL_FUSION_UNARY_SIGMOID_MUL`) in `binbcast.metal`.
-- **Fused `depth_mix + norm`, `gate_mix + norm` (with SWA broadcast), and `rms_norm_pair`** in `ssm.metal`.
-- **Fused `moe_reduce + ssm_conv_step`**, SWA K/V `conv + norm`, and extended `ssm_conv_split_to` (direct state-cache update, scale, residual, and `pp2` support).
-- **Vectorized small-K (`32..256`) & skinny-N (`nr0=1`) F32/F16/BF16 mat-vec kernels** + batched per-pass loop `msg_query` and grouped recurrent state fills/gathers.
-- **Long-context `q8_0` KV FlashAttention**: routes 1-token `q8_0` KV (`ne11 >= 8192`) to `fa_gqa` MMA kernel.
+GPU dispatches per decode token: **2,028 → 988**.
+
+## Key Optimizations
+
+**Fused decode kernels (Metal)**
+- `MUL_MAT_ID + GLU (SITU)` for IQ4_NL, Q8_0 and Q4_0 experts: gate and up projections in one pass.
+- `MOE_DOWN_CONV`: expert down-projection fused with the expert sum and the short-conv step (−96 dispatches/tok).
+- `ATTN_OUT_CONV`: attention `wo` mat-vec + sigmoid gate + causal post-conv + residual + state store in one kernel.
+- `SSM_CONV_STEP_NORM` writes normalized F16 K/V straight into the KV cache (−96 `SET_ROWS`/tok).
+- `REL_BIAS_TABLE` fuses the relative-position L2 clip and tau scale, and only computes the active position bins.
+- `depth_mix + norm`, `gate_mix + norm`, `rms_norm_pair`, `UNARY(sigmoid) + MUL`.
+- Vectorized Q8_0 and small-K / skinny-N mat-vec kernels (64-bit loads, half4 ALU, FP32 accumulation).
+
+**LM head**
+- `LM_HEAD_SCREEN`: a 4-bit popcount screen of the vocabulary followed by an exact Q8_0 rescore of the candidates. It is about 3.3× faster than the full head and is used only for greedy argmax with 1–2 rows. Larger verify batches use the shared-weight `mul_mv_mma` path.
+
+**Load-time weight transforms**
+- Stacked `attn_qgrs` projection: `wq + wqkv_gate + attn_rel + attn_sink_proj` (+ SWA pass-0 `wk + wv`) in one matmul with zero-copy views.
+- Loop controllers and MoE router (`ffn_gate_inp`) converted to F16 (−28 MB read per token, same PPL).
+
+**Speculative verify (DFlash2)**
+- `fa_gqa` attention for verify batches: GQA on the simdgroup matrix units, with f16 or q8_0 K/V. It is 1.4–3× faster than the vec kernel on long caches.
+- Indirect MoE verify (on by default): GPU-compacted expert lists, so each active expert's weights are read once per batch. Covers IQ4_NL and the Q8_0 tail layers (`blk.20–23`), and the compacted list is shared between gate_up and down.
+- Calibrated D-cut draft-length buckets and draft skipping when the predicted acceptance rate is low.
+
+**Graph / state**
+- Zero-copy recurrent history on 1-token decode (skips 48 `GET_ROWS`/tok), also with multi-slot `-np N`.
+- Empty state fills skipped and prefill output trimmed.
 
 ## Build (macOS / Apple Silicon)
 
@@ -42,13 +61,36 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 10 --target llama-server llama-bench llama-cli
 ```
 
-## Runtime Escape Hatches (A/B & Debugging)
+## Runtime Switches (A/B & Debugging)
 
-Every major fusion can be toggled off at runtime without rebuilding:
-- `LLAMA_QGRS_DISABLE=1` — disable stacked `attn_qgrs` attention projections
-- `GGML_METAL_MMID_SITU_DISABLE=1` — disable fused `MUL_MAT_ID (IQ4_NL) + GLU (SITU)`
-- `LLAMA_GATE_MIX_DISABLE=1` — disable fused `gate_mix + norm` / `rms_norm_pair`
-- `LLAMA_CONV_STEP_DISABLE=1` / `LLAMA_CONV_SPLIT_DISABLE=1` — disable fused short-conv kernels
+All are env vars. Set to `1` unless noted.
+
+| Disable a default-on optimization | |
+|---|---|
+| `LLAMA_QGRS_DISABLE` | stacked `attn_qgrs` projection |
+| `GGML_METAL_MMID_SITU_DISABLE` | fused `MUL_MAT_ID + GLU` |
+| `GGML_METAL_MOE_DOWN_CONV_DISABLE` | fused expert down + sum + conv |
+| `LLAMA_ATTN_OUT_CONV_DISABLE` | fused attention output + post-conv |
+| `LLAMA_KV_FUSE_DISABLE` | direct K/V cache store |
+| `LLAMA_GATE_MIX_DISABLE` | fused `gate_mix + norm` / `rms_norm_pair` |
+| `LLAMA_CONV_STEP_DISABLE` / `LLAMA_CONV_SPLIT_DISABLE` / `LLAMA_CONV_FOLD_DISABLE` | fused short-conv kernels |
+| `LLAMA_REL_CLIP_FUSE_DISABLE` / `LLAMA_REL_TRIM_DISABLE` / `LLAMA_REL_TABLE_UNFUSED` | relative-bias table fusions |
+| `LLAMA_MIX_UNFUSED` / `LLAMA_CTRL_MM_UNFUSED` | loop mix / controller fusions |
+| `LLAMA_LM_HEAD_SCREEN_DISABLE` | screened LM head (`_FORCE` forces it on) |
+| `LLAMA_HIST_COPY_FORCE` | zero-copy history (forces the copy) |
+| `LLAMA_PREFILL_TRIM_DISABLE` | prefill output trim |
+| `LLAMA_INKLING_ROUTER_F32` | keep the MoE router in F32 |
+| `GGML_METAL_MV_ID_IND=0` | indirect MoE verify |
+| `GGML_METAL_FA_MMA=0` | `fa_gqa` verify attention (`GGML_METAL_FA_MMA_MIN_KV` sets the cache-length threshold) |
+
+| Opt-in / tuning | |
+|---|---|
+| `LLAMA_MOE_PRUNE_RATIO`, `LLAMA_MOE_PRUNE_MIN_K` | **lossy** MoE expert pruning |
+| `LLAMA_INKLING_TURBO=1\|2\|3` | **lossy**: drop the weakest experts in late layers |
+| `LLAMA_QUANT_HADAMARD` (`_NO_WO`) | Hadamard-rotated quantization in `llama-quantize` |
+| `LLAMA_DFLASH2_DCUT`, `LLAMA_DFLASH2_DCUT_RMIN`, `LLAMA_DFLASH2_SKIP` | DFlash2 draft-length policy |
+| `GGML_METAL_MV_ID_GRP` | grouped expert mat-vec (slower; experimental) |
+| `GGML_METAL_CHUNK_NODES` | graph nodes per command-buffer chunk |
 
 ---
 
