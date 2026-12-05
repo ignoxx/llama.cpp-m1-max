@@ -45,11 +45,16 @@ kernel void kernel_gated_delta_net_impl(
     const uint state_in_base = (i23*args.ne21 + i21)*S_v*S_v + i20*S_v;
     device const float * s_ptr = (device const float *) (s) + state_in_base;
 
-    float ls[NSG];
+    float ls[4];
 
-    FOR_UNROLL (short j = 0; j < NSG; j++) {
-        const short is = tx*NSG + j;
-        ls[j] = s_ptr[is];
+    if (NSG == 4) {
+        const float4 s4 = ((device const float4 *) s_ptr)[tx];
+        ls[0] = s4[0]; ls[1] = s4[1]; ls[2] = s4[2]; ls[3] = s4[3];
+    } else {
+        FOR_UNROLL (short j = 0; j < NSG; j++) {
+            const short is = tx*NSG + j;
+            ls[j] = s_ptr[is];
+        }
     }
 
     device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20;
@@ -126,49 +131,74 @@ kernel void kernel_gated_delta_net_impl(
 
         if (args.keep) {
             device float * dst_state = (device float *)state_out + state_out_base;
-            FOR_UNROLL (short j = 0; j < NSG; j++) {
-                const short is = tx*NSG + j;
-                dst_state[is] = ls[j];
+            if (NSG == 4) {
+                ((device float4 *) dst_state)[tx] = float4(ls[0], ls[1], ls[2], ls[3]);
+            } else {
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    dst_state[is] = ls[j];
+                }
             }
         }
     }
 
     for (short t = 0; t < args.ne22; t++) {
-        float s_k = 0.0f;
+        float y;
+        if (NSG == 4) {
+            float4 ls4 = float4(ls[0], ls[1], ls[2], ls[3]);
+            const float4 k4 = ((device const float4 *) k_ptr)[tx];
+            const float4 q4 = ((device const float4 *) q_ptr)[tx];
 
-        if (G == 1) {
-            const float g_exp = exp(g_ptr[0]);
-
-            FOR_UNROLL (short j = 0; j < NSG; j++) {
-                const short is = tx*NSG + j;
-                ls[j] *= g_exp;
-
-                s_k += ls[j]*k_ptr[is];
+            if (G == 1) {
+                ls4 *= exp(g_ptr[0]);
+            } else {
+                ls4 *= exp(((device const float4 *) g_ptr)[tx]);
             }
+
+            const float s_k = simd_sum(dot(ls4, k4));
+            const float d   = (v_ptr[i20] - s_k)*b_ptr[0];
+
+            ls4 += k4 * d;
+            y = simd_sum(dot(ls4, q4));
+
+            ls[0] = ls4[0]; ls[1] = ls4[1]; ls[2] = ls4[2]; ls[3] = ls4[3];
         } else {
-            // KDA
+            float s_k = 0.0f;
+
+            if (G == 1) {
+                const float g_exp = exp(g_ptr[0]);
+
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[j] *= g_exp;
+
+                    s_k += ls[j]*k_ptr[is];
+                }
+            } else {
+                // KDA
+                FOR_UNROLL (short j = 0; j < NSG; j++) {
+                    const short is = tx*NSG + j;
+                    ls[j] *= exp(g_ptr[is]);
+
+                    s_k += ls[j]*k_ptr[is];
+                }
+            }
+
+            s_k = simd_sum(s_k);
+
+            const float d = (v_ptr[i20] - s_k)*b_ptr[0];
+
+            y = 0.0f;
+
             FOR_UNROLL (short j = 0; j < NSG; j++) {
                 const short is = tx*NSG + j;
-                ls[j] *= exp(g_ptr[is]);
+                ls[j] += k_ptr[is]*d;
 
-                s_k += ls[j]*k_ptr[is];
+                y += ls[j]*q_ptr[is];
             }
+
+            y = simd_sum(y);
         }
-
-        s_k = simd_sum(s_k);
-
-        const float d = (v_ptr[i20] - s_k)*b_ptr[0];
-
-        float y = 0.0f;
-
-        FOR_UNROLL (short j = 0; j < NSG; j++) {
-            const short is = tx*NSG + j;
-            ls[j] += k_ptr[is]*d;
-
-            y += ls[j]*q_ptr[is];
-        }
-
-        y = simd_sum(y);
 
         if (tx == 0) {
             dst_attn[t*args.ne21*S_v] = y*scale;
@@ -185,9 +215,13 @@ kernel void kernel_gated_delta_net_impl(
             const int target_slot = (int)args.ne22 - 1 - (int)t;
             if (target_slot >= 0 && target_slot < (int)K) {
                 device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
-                FOR_UNROLL (short j = 0; j < NSG; j++) {
-                    const short is = tx*NSG + j;
-                    dst_state[is] = ls[j];
+                if (NSG == 4) {
+                    ((device float4 *) dst_state)[tx] = float4(ls[0], ls[1], ls[2], ls[3]);
+                } else {
+                    FOR_UNROLL (short j = 0; j < NSG; j++) {
+                        const short is = tx*NSG + j;
+                        dst_state[is] = ls[j];
+                    }
                 }
             }
         }
@@ -196,9 +230,13 @@ kernel void kernel_gated_delta_net_impl(
     // replay with keep: the state output is the state after the replay
     if (K == 1 && !(FC_gated_delta_net_rep && args.keep)) {
         device float * dst_state = (device float *)state_out + state_out_base;
-        FOR_UNROLL (short j = 0; j < NSG; j++) {
-            const short is = tx*NSG + j;
-            dst_state[is] = ls[j];
+        if (NSG == 4) {
+            ((device float4 *) dst_state)[tx] = float4(ls[0], ls[1], ls[2], ls[3]);
+        } else {
+            FOR_UNROLL (short j = 0; j < NSG; j++) {
+                const short is = tx*NSG + j;
+                dst_state[is] = ls[j];
+            }
         }
     }
 

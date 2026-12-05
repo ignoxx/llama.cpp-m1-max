@@ -296,6 +296,12 @@ typedef struct {
 } ggml_metal_kargs_bin;
 
 typedef struct {
+    int32_t ne0_4;
+    int32_t nrows;
+    int32_t gate_bcast;
+} ggml_metal_kargs_sigmoid_mul_add;
+
+typedef struct {
     int64_t ne0;
     int64_t ne1;
     size_t nb01;

@@ -951,6 +951,82 @@ static bool ggml_metal_fusion_check_unary_sigmoid_mul(
     return true;
 }
 
+// UNARY (sigmoid) + MUL + ADD: base + x * sigmoid(gate), supporting scalar-broadcast or elementwise gate
+static const std::vector<ggml_op> ops_unary_sigmoid_mul_add = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+
+static bool ggml_metal_fusion_check_unary_sigmoid_mul_add(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * un  = nodes[0];
+    const ggml_tensor * mul = nodes[1];
+    const ggml_tensor * add = nodes[2];
+
+    if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || un->src[1]) {
+        return false;
+    }
+
+    if (mul->op != GGML_OP_MUL || add->op != GGML_OP_ADD) {
+        return false;
+    }
+
+    if (mul->src[0] != un && mul->src[1] != un) {
+        return false;
+    }
+    const ggml_tensor * x = (mul->src[0] == un) ? mul->src[1] : mul->src[0];
+    if (!x || x == un) {
+        return false;
+    }
+
+    if (add->src[0] != mul && add->src[1] != mul) {
+        return false;
+    }
+    const ggml_tensor * base = (add->src[0] == mul) ? add->src[1] : add->src[0];
+    if (!base || base == mul) {
+        return false;
+    }
+
+    const ggml_tensor * gate = un->src[0];
+    if (!gate) {
+        return false;
+    }
+
+    if (gate->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32 || base->type != GGML_TYPE_F32 ||
+        un->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (!ggml_is_contiguous(gate) || !ggml_is_contiguous(x) || !ggml_is_contiguous(base) || !ggml_is_contiguous(add)) {
+        return false;
+    }
+
+    if (!ggml_are_same_shape(base, add) || !ggml_are_same_shape(x, add) || !ggml_are_same_shape(mul, add)) {
+        return false;
+    }
+
+    if (add->ne[0] % 4 != 0) {
+        return false;
+    }
+
+    const bool gate_elem  = ggml_are_same_shape(gate, add);
+    const bool gate_bcast = (gate->ne[0] == 1 && gate->ne[1] == add->ne[1] && gate->ne[2] == add->ne[2] && gate->ne[3] == add->ne[3]);
+    if (!gate_elem && !gate_bcast) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 2] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+
+    return true;
+}
+
 // MUL_MAT_ID (IQ4_NL) + VIEW(gate) + VIEW(up) + GLU (SITU): fuses split SITU activation into the IQ4_NL mul_mv_id epilogue
 static bool ggml_metal_fusion_check_mul_mat_id_situ(
         const ggml_metal_fusion       * fusion,
@@ -1423,7 +1499,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_UNARY_SIGMOID_MUL, ops_unary_sigmoid_mul, {}, false, ggml_metal_fusion_check_unary_sigmoid_mul },
+    { GGML_METAL_FUSION_UNARY_SIGMOID_MUL,     ops_unary_sigmoid_mul,     {}, false, ggml_metal_fusion_check_unary_sigmoid_mul },
+    { GGML_METAL_FUSION_UNARY_SIGMOID_MUL_ADD, ops_unary_sigmoid_mul_add, {}, true,  ggml_metal_fusion_check_unary_sigmoid_mul_add },
 
     { GGML_METAL_FUSION_MUL_MAT_ID_SITU,       ops_mul_mat_id_situ,       {}, true,  ggml_metal_fusion_check_mul_mat_id_situ },
     { GGML_METAL_FUSION_MOE_DOWN_CONV,         ops_moe_down_conv,         {}, true,  ggml_metal_fusion_check_moe_down_conv },
