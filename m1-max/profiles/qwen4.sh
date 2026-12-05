@@ -1,5 +1,6 @@
-# Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, lazy n-gram SSD)
+# Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, native MTP + n-gram lossless spec)
 MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
+MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 SLOTS="$HOME/.cache/qwen4-slots"
 mkdir -p "$SLOTS"
 
@@ -11,3 +12,12 @@ EXTRA_ARGS=(
   --slot-save-path "$SLOTS"
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 )
+
+if [[ "${QWEN4_MTP:-1}" != "0" && -f "$MTP_MODEL" ]]; then
+  EXTRA_ARGS+=(
+    -md "$MTP_MODEL"
+    --spec-type ngram-mod,draft-mtp
+    --spec-draft-n-max 2
+    -ngld 99
+  )
+fi

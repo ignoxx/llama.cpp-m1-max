@@ -45,8 +45,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_L2_NORM_SCALE,     // L2_NORM + SCALE
     GGML_METAL_FUSION_MUL_L2_NORM_SCALE, // MUL (row-broadcast weight) + L2_NORM + SCALE
-    GGML_METAL_FUSION_UNARY_SIGMOID_MUL,     // UNARY (sigmoid) + MUL
-    GGML_METAL_FUSION_UNARY_SIGMOID_MUL_ADD, // UNARY (sigmoid) + MUL + ADD (supports scalar-broadcast gate)
+    GGML_METAL_FUSION_UNARY_SIGMOID_MUL, // UNARY (sigmoid) + MUL
     GGML_METAL_FUSION_MUL_MAT_ID_SITU,   // MUL_MAT_ID (IQ4_NL/Q8_0) + GLU (SITU)
     GGML_METAL_FUSION_MOE_DOWN_CONV,     // MUL_MAT_ID (IQ4_NL/Q8_0) + SSM_CONV_STEP (MoE reduce + conv + res + state)
     GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU, // MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU)

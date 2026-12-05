@@ -483,9 +483,13 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     const float dl = d * sc[0];
     const float ml = min * sc[1];
 
-    const ushort mask = il < 2 ? 0x0F : 0xF0;
-    for (int i = 0; i < 16; ++i) {
-        reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * (q[i] & mask) - ml);
+    const uchar mask = il < 2 ? 0x0Fu : 0xF0u;
+    using T = typename value_type<type4x4>::type;
+    device const uchar4 * q4 = (device const uchar4 *) q;
+    FOR_UNROLL (short i = 0; i < 4; ++i) {
+        const uchar4 qv = q4[i] & mask;
+        const float4 f  = fma(float4(dl), float4(qv), float4(-ml));
+        reg[i] = vec<T, 4>(f);
     }
 }
 

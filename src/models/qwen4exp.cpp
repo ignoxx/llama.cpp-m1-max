@@ -655,7 +655,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
-    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 2 &&
+    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 8 &&
             (!loras || loras->empty()) && !model.w_scales.get(model.output) &&
             (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
             !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
@@ -751,6 +751,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(res->t_h_nextn, "h_nextn", il);
     ggml_build_forward_expand(gf, res->t_h_nextn);
 
+    if (n_outputs == 0) {
+        // catch-up pass: only KV cache + h_nextn are needed, skip head_mix + output.weight
+        res->t_embd   = nullptr;
+        res->t_logits = nullptr;
+        return;
+    }
+
     hc_mix head_mix = build_hc_mix(ggml_reshape_3d(ctx0, flat_out, n_embd, hc, flat_out->ne[1]),
             layer.nextn.hc_head_norm, layer.nextn.hc_head_down, layer.nextn.hc_head_up,
             nullptr, nullptr, il);
@@ -759,7 +766,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     res->t_embd = cur;
 
     const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
-    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 2 &&
+    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 8 &&
             (!loras || loras->empty()) && !model.w_scales.get(model.output) &&
             (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
             !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");

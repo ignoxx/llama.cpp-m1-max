@@ -279,34 +279,3 @@ template [[host_name("kernel_repeat_bf16")]] kernel kernel_repeat_t kernel_repea
 #endif
 template [[host_name("kernel_repeat_i32")]] kernel kernel_repeat_t kernel_repeat<int>;
 template [[host_name("kernel_repeat_i16")]] kernel kernel_repeat_t kernel_repeat<short>;
-
-kernel void kernel_sigmoid_mul_add_f32_4(
-        constant ggml_metal_kargs_sigmoid_mul_add & args,
-        device const char * base,
-        device const char * x,
-        device const char * gate,
-        device       char * dst,
-        uint3   tgpig[[threadgroup_position_in_grid]],
-        ushort3 tpitg[[thread_position_in_threadgroup]],
-        ushort3   ntg[[threads_per_threadgroup]]) {
-    const int i0 = (int) tgpig.x * (int) ntg.x + (int) tpitg.x;
-    const int row = (int) tgpig.y;
-    if (i0 >= args.ne0_4 || row >= args.nrows) {
-        return;
-    }
-
-    const uint64_t idx4 = (uint64_t) row * (uint64_t) args.ne0_4 + (uint64_t) i0;
-    const float4 b = ((device const float4 *) base)[idx4];
-    const float4 v = ((device const float4 *) x)[idx4];
-
-    float4 g;
-    if (args.gate_bcast) {
-        const float gv = ((device const float *) gate)[row];
-        g = float4(1.0f / (1.0f + exp(-gv)));
-    } else {
-        const float4 gv = ((device const float4 *) gate)[idx4];
-        g = 1.0f / (1.0f + exp(-gv));
-    }
-
-    ((device float4 *) dst)[idx4] = b + v * g;
-}

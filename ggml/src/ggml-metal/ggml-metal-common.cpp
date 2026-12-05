@@ -129,7 +129,6 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
-            return 4;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:
