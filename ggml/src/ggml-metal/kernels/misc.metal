@@ -830,6 +830,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_scale != 0.0f) {
+            post_lane = args.post_scale / (1.0f + exp(-post_lane));
+        }
     }
 
     float post_reg[hc];

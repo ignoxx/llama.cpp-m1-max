@@ -1235,6 +1235,191 @@ kernel void kernel_lm_head_screen_q8_0(
     }
 }
 
+// Two-stage 1-bit screened Q6_K lm_head (exact Stage 2 Q6_K dot product for 6,144 top candidates)
+kernel void kernel_lm_head_screen_q6_K(
+        constant ggml_metal_kargs_lm_head_screen & args,
+        device const char * w_q6,
+        device const char * cur,
+        device const char * sign,
+        device       char * dst,
+        threadgroup uint32_t * smem_u32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3  ntg3[[threads_per_threadgroup]]) {
+    const int g   = (int) tgpig.x;
+    const int tok = (int) tgpig.y;
+    const int ne0 = args.ne0;
+    const int n4  = ne0 >> 2;
+    const int nb  = ne0 >> 5; // ne0 / 32
+    const int nb_k = ne0 >> 8; // ne0 / 256
+    const int ntg = ntg3.x;
+
+    device const float  * h  = (device const float  *) (cur + (uint64_t)tok * args.nb11);
+    device const float4 * h4 = (device const float4 *) h;
+
+    threadgroup uint32_t * h_sgn = smem_u32;
+    threadgroup uint32_t * h_b0  = smem_u32 + nb;
+    threadgroup uint32_t * h_b1  = smem_u32 + 2 * nb;
+    threadgroup uint32_t * h_b2  = smem_u32 + 3 * nb;
+    threadgroup uint32_t * h_b3  = smem_u32 + 4 * nb;
+    threadgroup float    * rbuf  = (threadgroup float *) (smem_u32 + 5 * nb);
+
+    float lss = 0.0f;
+    for (int i = tiitg; i < n4; i += ntg) {
+        const float4 v = h4[i];
+        lss += dot(v, v);
+    }
+    lss = simd_sum(lss);
+    if (tiisg == 0) {
+        rbuf[sgitg] = lss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float ss = 0.0f;
+    for (int s = 0; s < 8; ++s) {
+        ss += rbuf[s];
+    }
+    const float rms = sqrt(ss / float(ne0) + 1e-12f);
+    const float inv_scale = 15.0f / (4.0f * rms);
+
+    uint local_mag_sum = 0;
+    for (int b = tiitg; b < nb; b += ntg) {
+        uint32_t ms = 0, m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+        const int base = b * 32;
+        for (int k = 0; k < 32; ++k) {
+            const float v = h[base + k];
+            const uint32_t bit = 1u << k;
+            if (v >= 0.0f) ms |= bit;
+            const int q = min(15, (int) rint(fabs(v) * inv_scale));
+            if (q & 1) m0 |= bit;
+            if (q & 2) m1 |= bit;
+            if (q & 4) m2 |= bit;
+            if (q & 8) m3 |= bit;
+            local_mag_sum += (uint) q;
+        }
+        h_sgn[b] = ms;
+        h_b0[b]  = m0;
+        h_b1[b]  = m1;
+        h_b2[b]  = m2;
+        h_b3[b]  = m3;
+    }
+    local_mag_sum = simd_sum(local_mag_sum);
+    if (tiisg == 0) {
+        ((threadgroup uint32_t *) rbuf)[sgitg] = local_mag_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int h_mag_sum = 0;
+    for (int s = 0; s < 8; ++s) {
+        h_mag_sum += (int) ((threadgroup uint32_t *) rbuf)[s];
+    }
+
+    const int n_tiles = (args.n_vocab + 31) / 32;
+    const int tiles_per_tg = (n_tiles + 255) / 256;
+    const int t0 = g * tiles_per_tg;
+    const int t1 = min(t0 + tiles_per_tg, n_tiles);
+
+    device float * dst_tok = (device float *) (dst + (uint64_t)tok * args.nb1);
+
+    float best0_s = -INFINITY; int best0_r = -1;
+    float best1_s = -INFINITY; int best1_r = -1;
+    float best2_s = -INFINITY; int best2_r = -1;
+
+    for (int t = t0 + (int) sgitg; t < t1; t += 8) {
+        const int r = t * 32 + (int) tiisg;
+        if (r < args.n_vocab) {
+            dst_tok[r] = -1e9f;
+            device const uint32_t * tile_base = (device const uint32_t *) (sign + (uint64_t)t * args.nb21);
+            uint acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
+            for (int b = 0; b < nb; ++b) {
+                const uint32_t x = ~(tile_base[b * 32 + tiisg] ^ h_sgn[b]);
+                acc0 += popcount(x & h_b0[b]);
+                acc1 += popcount(x & h_b1[b]);
+                acc2 += popcount(x & h_b2[b]);
+                acc3 += popcount(x & h_b3[b]);
+            }
+            const float acc = float(2 * int(acc0 + (acc1 << 1) + (acc2 << 2) + (acc3 << 3)) - h_mag_sum);
+            const float rnorm = as_type<float>(tile_base[nb * 32 + tiisg]);
+            const float score = acc * rnorm;
+            if (score > best0_s) {
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = best0_s; best1_r = best0_r;
+                best0_s = score;   best0_r = r;
+            } else if (score > best1_s) {
+                best2_s = best1_s; best2_r = best1_r;
+                best1_s = score;   best1_r = r;
+            } else if (score > best2_s) {
+                best2_s = score;   best2_r = r;
+            }
+        }
+    }
+
+    // Stage 2: exact Q6_K dot product for top-3 rows per simdgroup
+    constexpr uint8_t kmask1 = 0x03;
+    constexpr uint8_t kmask2 = 0x0C;
+    constexpr uint8_t kmask3 = 0x30;
+    constexpr uint8_t kmask4 = 0xC0;
+
+    const short tid = tiisg / 2;
+    const short ix  = tiisg % 2;
+    const short ip  = tid / 8;         // 0 or 1
+    const short il  = tid % 8;
+    const short l0  = 4 * il;
+    const short is  = 8 * ip + l0 / 16;
+
+    const short y_offset   = 128 * ip + l0;
+    const short q_offset_l =  64 * ip + l0;
+    const short q_offset_h =  32 * ip + l0;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        float win_s = best0_s;
+        int   win_r = best0_r;
+        int   win_l = (int) tiisg;
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float os = simd_shuffle_xor(win_s, mask);
+            const int   orow = simd_shuffle_xor(win_r, mask);
+            const int   ol = simd_shuffle_xor(win_l, mask);
+            if (os > win_s || (os == win_s && orow > win_r)) {
+                win_s = os;
+                win_r = orow;
+                win_l = ol;
+            }
+        }
+        if ((int) tiisg == win_l) {
+            best0_s = best1_s; best0_r = best1_r;
+            best1_s = best2_s; best1_r = best2_r;
+            best2_s = -INFINITY; best2_r = -1;
+        }
+        if (win_r >= 0) {
+            device const char * brow = w_q6 + (uint64_t)win_r * args.nb01;
+            float sum = 0.0f;
+            for (int i = ix; i < nb_k; i += 2) {
+                // block_q6_K layout: ql[128], qh[64], scales[16], half d (total 210 bytes)
+                device const char    * blk = brow + (uint64_t)i * 210;
+                device const uint8_t * q1  = (device const uint8_t *)(blk)       + q_offset_l;
+                device const uint8_t * q2  = q1 + 32;
+                device const uint8_t * qh  = (device const uint8_t *)(blk + 128) + q_offset_h;
+                device const int8_t  * sc  = (device const int8_t  *)(blk + 192) + is;
+                const float d = float(*(device const half *)(blk + 208));
+                device const float * y = h + i * 256 + y_offset;
+
+                float4 sums = {0.f, 0.f, 0.f, 0.f};
+                FOR_UNROLL (short l = 0; l < 4; ++l) {
+                    sums[0] += y[l +  0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+                    sums[1] += y[l + 32] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+                    sums[2] += y[l + 64] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+                    sums[3] += y[l + 96] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
+                }
+                sum += d * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
+            }
+            sum = simd_sum(sum);
+            if (tiisg == 0) {
+                dst_tok[win_r] = sum;
+            }
+        }
+    }
+}
+
 // ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
 // tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
 kernel void kernel_rms_norm_pair_mm_f16(

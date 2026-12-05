@@ -6066,7 +6066,7 @@ struct ggml_tensor * ggml_lm_head_screen(
         struct ggml_tensor  * cur,
         struct ggml_tensor  * sign,
         int64_t               n_vocab) {
-    GGML_ASSERT(w_q8->type == GGML_TYPE_Q8_0 && cur->type == GGML_TYPE_F32 && sign->type == GGML_TYPE_I32);
+    GGML_ASSERT((w_q8->type == GGML_TYPE_Q8_0 || w_q8->type == GGML_TYPE_Q6_K) && cur->type == GGML_TYPE_F32 && sign->type == GGML_TYPE_I32);
     GGML_ASSERT(w_q8->ne[0] == cur->ne[0] && w_q8->ne[0] % 32 == 0);
     GGML_ASSERT(sign->ne[0] == 32*(w_q8->ne[0]/32 + 1) && n_vocab > 0 && n_vocab <= w_q8->ne[1]);
 

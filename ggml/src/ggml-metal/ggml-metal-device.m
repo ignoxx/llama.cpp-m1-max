@@ -1965,7 +1965,10 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_REL_BIAS_TABLE:
             return op->src[0]->ne[0] <= 32;
         case GGML_OP_LM_HEAD_SCREEN:
-            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] % 32 == 0 && op->src[0]->ne[0] <= 4096;
+            return has_simdgroup_reduction &&
+                ((op->src[0]->type == GGML_TYPE_Q8_0 && op->src[0]->ne[0] % 32 == 0) ||
+                 (op->src[0]->type == GGML_TYPE_Q6_K && op->src[0]->ne[0] % 256 == 0)) &&
+                op->src[0]->ne[0] <= 4096;
         case GGML_OP_ATTN_OUT_CONV:
             return has_simdgroup_reduction && (op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q4_0) && op->src[0]->ne[0] % 32 == 0;
         case GGML_OP_ANE_MM:

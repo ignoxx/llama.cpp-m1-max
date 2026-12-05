@@ -48,6 +48,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_UNARY_SIGMOID_MUL, // UNARY (sigmoid) + MUL
     GGML_METAL_FUSION_MUL_MAT_ID_SITU,   // MUL_MAT_ID (IQ4_NL/Q8_0) + GLU (SITU)
     GGML_METAL_FUSION_MOE_DOWN_CONV,     // MUL_MAT_ID (IQ4_NL/Q8_0) + SSM_CONV_STEP (MoE reduce + conv + res + state)
+    GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU, // MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU)
+    GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, // UNARY (sigmoid) + SCALE + DSV4_HC_POST (nocomb)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

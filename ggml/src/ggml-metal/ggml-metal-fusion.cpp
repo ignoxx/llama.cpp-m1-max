@@ -1104,8 +1104,131 @@ static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_A
 static const std::vector<ggml_op> ops_l2_norm_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_mul_l2_norm_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_unary_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
-static const std::vector<ggml_op> ops_mul_mat_id_situ   = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
-static const std::vector<ggml_op> ops_moe_down_conv     = { GGML_OP_MUL_MAT_ID, GGML_OP_SSM_CONV_STEP };
+static const std::vector<ggml_op> ops_mul_mat_id_situ        = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_moe_down_conv          = { GGML_OP_MUL_MAT_ID, GGML_OP_SSM_CONV_STEP };
+static const std::vector<ggml_op> ops_mul_mat_id_swiglu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
+static const std::vector<ggml_op> ops_sigmoid_scale_hc_post  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+// MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU): fuses separate gate_exps + up_exps + SwiGLU into one kernel
+static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * mm0 = nodes[0];
+    const ggml_tensor * mm1 = nodes[1];
+    const ggml_tensor * glu = nodes[2];
+
+    if (mm0->op != GGML_OP_MUL_MAT_ID || mm1->op != GGML_OP_MUL_MAT_ID || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU) {
+        return false;
+    }
+
+    // glu must consume mm0 and mm1 (in either order)
+    if (!((glu->src[0] == mm0 && glu->src[1] == mm1) || (glu->src[0] == mm1 && glu->src[1] == mm0))) {
+        return false;
+    }
+
+    const ggml_tensor * w0   = mm0->src[0];
+    const ggml_tensor * w1   = mm1->src[0];
+    const ggml_tensor * src1 = mm0->src[1];
+    const ggml_tensor * ids  = mm0->src[2];
+
+    if (!w0 || !w1 || !src1 || !ids || mm1->src[1] != src1 || mm1->src[2] != ids) {
+        return false;
+    }
+
+    if (w0->type != GGML_TYPE_Q4_K || w1->type != GGML_TYPE_Q4_K ||
+        src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        mm0->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (w0->ne[0] != w1->ne[0] || w0->ne[1] != w1->ne[1] || w0->ne[2] != w1->ne[2] ||
+        w0->ne[3] != 1 || w1->ne[3] != 1 || src1->ne[3] != 1 ||
+        w0->nb[0] != w1->nb[0] || w0->nb[1] != w1->nb[1] || w0->nb[2] != w1->nb[2]) {
+        return false;
+    }
+
+    if (ggml_is_transposed(w0) || ggml_is_transposed(w1) || ggml_is_transposed(src1) ||
+        !ggml_is_contiguous(mm0) || !ggml_is_contiguous(mm1) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+
+    if (w0->ne[0] % ggml_blck_size(w0->type) != 0 || glu->ne[0] != mm0->ne[0] || glu->ne[1] != mm0->ne[1] ||
+        glu->ne[2] != mm0->ne[2] || glu->ne[3] != 1) {
+        return false;
+    }
+
+    // decode / small verify batches only (large prefill uses MMA)
+    if (ids->ne[1] > 8) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(glu, 1) != 0) { // no swapped split
+        return false;
+    }
+
+    return true;
+}
+
+// UNARY (SIGMOID) + SCALE + DSV4_HC_POST (nocomb): fuses 2*sigmoid(inject) into dsv4_hc_post
+static bool ggml_metal_fusion_check_sigmoid_scale_hc_post(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig   = nodes[0];
+    const ggml_tensor * scale = nodes[1];
+    const ggml_tensor * post  = nodes[2];
+
+    if (sig->op != GGML_OP_UNARY || scale->op != GGML_OP_SCALE || post->op != GGML_OP_DSV4_HC_POST) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+
+    if (scale->src[0] != sig || post->src[2] != scale || post->src[3] != nullptr) {
+        return false;
+    }
+
+    if (sig->src[0]->type != GGML_TYPE_F32 || post->src[0]->type != GGML_TYPE_F32 ||
+        post->src[1]->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        post->src[1]->ne[1] != 4) {
+        return false;
+    }
+
+    float s = 0.0f;
+    float b = 0.0f;
+    memcpy(&s, (const int32_t *) scale->op_params + 0, sizeof(s));
+    memcpy(&b, (const int32_t *) scale->op_params + 1, sizeof(b));
+    if (s == 0.0f || b != 0.0f) {
+        return false;
+    }
+
+    return true;
+}
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -1162,8 +1285,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_UNARY_SIGMOID_MUL, ops_unary_sigmoid_mul, {}, false, ggml_metal_fusion_check_unary_sigmoid_mul },
 
-    { GGML_METAL_FUSION_MUL_MAT_ID_SITU,   ops_mul_mat_id_situ,   {}, true,  ggml_metal_fusion_check_mul_mat_id_situ },
-    { GGML_METAL_FUSION_MOE_DOWN_CONV,     ops_moe_down_conv,     {}, true,  ggml_metal_fusion_check_moe_down_conv },
+    { GGML_METAL_FUSION_MUL_MAT_ID_SITU,       ops_mul_mat_id_situ,       {}, true,  ggml_metal_fusion_check_mul_mat_id_situ },
+    { GGML_METAL_FUSION_MOE_DOWN_CONV,         ops_moe_down_conv,         {}, true,  ggml_metal_fusion_check_moe_down_conv },
+    { GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU,     ops_mul_mat_id_swiglu,     {}, true,  ggml_metal_fusion_check_mul_mat_id_swiglu },
+    { GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, ops_sigmoid_scale_hc_post, {}, false, ggml_metal_fusion_check_sigmoid_scale_hc_post },
 };
 
 // ---- alloc deps -----------------------------------------------------------

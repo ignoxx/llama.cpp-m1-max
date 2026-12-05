@@ -357,6 +357,63 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
 
 // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
 // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
+void llama_model_qwen4exp::post_load_data() {
+    const int n_layer = hparams.n_layer_all;
+    const float inv_hc = 1.0f / (float) hparams.dsv4_hc_mult;
+    shexp_gate_up.assign(n_layer, nullptr);
+
+    const bool do_router_f16  = !getenv("LLAMA_M1_ROUTER_F32");
+    const bool do_hc_scale    = !getenv("LLAMA_M1_HC_SCALE_DISABLE");
+    const bool do_shexp_stack = !getenv("LLAMA_M1_SHEXP_STACK_DISABLE");
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = layers[il];
+
+        if (do_router_f16 && layer.ffn_gate_inp && layer.ffn_gate_inp->type == GGML_TYPE_F32 &&
+                !w_scales.get(layer.ffn_gate_inp)) {
+            router_f16[layer.ffn_gate_inp] = concat_weights({ layer.ffn_gate_inp },
+                    { layer.ffn_gate_inp->ne[0], layer.ffn_gate_inp->ne[1], 1 },
+                    format("blk.%d.ffn_gate_inp.f16", il).c_str(), nullptr, GGML_TYPE_F16);
+        }
+
+        if (do_shexp_stack && layer.ffn_gate_shexp && layer.ffn_up_shexp &&
+                layer.ffn_gate_shexp->type == layer.ffn_up_shexp->type &&
+                layer.ffn_gate_shexp->ne[0] == layer.ffn_up_shexp->ne[0] &&
+                layer.ffn_gate_shexp->ne[1] == layer.ffn_up_shexp->ne[1] &&
+                !w_scales.get(layer.ffn_gate_shexp) && !w_scales.get(layer.ffn_up_shexp)) {
+            shexp_gate_up[il] = concat_weights(
+                    { layer.ffn_gate_shexp, layer.ffn_up_shexp },
+                    { layer.ffn_gate_shexp->ne[0], layer.ffn_gate_shexp->ne[1] * 2, 1 },
+                    format("blk.%d.ffn_gate_up_shexp", il).c_str());
+        }
+
+        if (do_hc_scale) {
+            for (ggml_tensor * wn : { layer.hc_attn_norm, layer.hc_ffn_norm }) {
+                if (!wn || wn->type != GGML_TYPE_F32 || !wn->buffer) {
+                    continue;
+                }
+                ggml_tensor * scaled = concat_weights({ wn }, { wn->ne[0], wn->ne[1], 1 },
+                        format("%s.scaled", wn->name).c_str(), nullptr, GGML_TYPE_F32);
+                if (scaled) {
+                    const size_t n = ggml_nelements(scaled);
+                    std::vector<float> buf(n);
+                    ggml_backend_tensor_get(scaled, buf.data(), 0, n * sizeof(float));
+                    for (size_t i = 0; i < n; ++i) {
+                        buf[i] *= inv_hc;
+                    }
+                    ggml_backend_tensor_set(scaled, buf.data(), 0, n * sizeof(float));
+                    hc_norm_scaled[wn] = scaled;
+                }
+            }
+        }
+    }
+
+    if (!getenv("LLAMA_LM_HEAD_SCREEN_DISABLE") && output &&
+            (output->type == GGML_TYPE_Q8_0 || output->type == GGML_TYPE_Q6_K)) {
+        lm_head_sign = build_lm_head_sign_q8_0(output, output->ne[1]);
+    }
+}
+
 llama_model_qwen4exp::graph::hc_mix
 llama_model_qwen4exp::graph::build_hc_mix(
         ggml_tensor *  x,
@@ -370,9 +427,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
 
+    const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+    const bool use_pre_scaled_norm = cparams.fused_dsv4_hc_pre && il >= 0 &&
+            q4m.hc_norm_scaled.count(w_norm) > 0 && (!loras || loras->empty());
+    ggml_tensor * w_norm_use = use_pre_scaled_norm ? q4m.hc_norm_scaled.at(w_norm) : w_norm;
+
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
-    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm);
+    ggml_tensor * xn = ggml_mul(ctx0, ggml_rms_norm(ctx0, x, hparams.f_norm_rms_eps), w_norm_use);
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
@@ -382,13 +444,18 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        // scale the combined rows before the split; both lo and inject use 1/hc (folded into w_norm_use when enabled)
+        if (!use_pre_scaled_norm) {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        }
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        lo = build_lora_mm(w_down, xn);
+        if (!use_pre_scaled_norm) {
+            lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+        }
     }
     lo = ggml_silu(ctx0, lo);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
@@ -399,7 +466,8 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
-                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt),
+                use_pre_scaled_norm ? 1.0f : 1.0f / (float) hc);
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
@@ -435,16 +503,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nt = residual->ne[2];
 
-    // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
-    ggml_tensor * w = ggml_sigmoid(ctx0, inject);
-    w = ggml_scale(ctx0, w, 2.0f);
-
     ggml_tensor * cur = nullptr;
     if (cparams.fused_dsv4_hc_post && il >= 0) {
-        // identity comb: every stream adds the same block output, scaled by its own weight
-        cur = ggml_dsv4_hc_post(ctx0, block_out, residual, w, nullptr);
+        // identity comb: every stream adds the same block output, scaled by 2*sigmoid(inject)
+        cur = ggml_dsv4_hc_post(ctx0, block_out, residual, inject, nullptr);
+        {
+            const float post_scale = 2.0f;
+            memcpy(cur->op_params, &post_scale, sizeof(post_scale));
+        }
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_POST, cur, il});
     } else {
+        // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+        ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+        w = ggml_scale(ctx0, w, 2.0f);
+
         w = ggml_reshape_3d(ctx0, w, 1, hc, nt);
 
         ggml_tensor * b = ggml_reshape_3d(ctx0, block_out, n_embd, 1, nt);
@@ -582,7 +654,16 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 2 &&
+            (!loras || loras->empty()) && !model.w_scales.get(model.output) &&
+            (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
+            !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
+    if (use_lm_screen) {
+        cur = ggml_lm_head_screen(ctx0, model.output, cur, q4m.lm_head_sign, model.output->ne[1]);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -677,7 +758,16 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+    const bool use_lm_screen = q4m.lm_head_sign != nullptr && cur->ne[1] <= 2 &&
+            (!loras || loras->empty()) && !model.w_scales.get(model.output) &&
+            (cparams.lm_head_argmax_only || getenv("LLAMA_LM_HEAD_SCREEN_FORCE")) &&
+            !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
+    if (use_lm_screen) {
+        cur = ggml_lm_head_screen(ctx0, model.output, cur, q4m.lm_head_sign, model.output->ne[1]);
+    } else {
+        cur = build_lora_mm(model.output, cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1240,9 +1330,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+    ggml_tensor * router_w = q4m.router_f16.count(model.layers[il].ffn_gate_inp)
+            ? q4m.router_f16.at(model.layers[il].ffn_gate_inp)
+            : model.layers[il].ffn_gate_inp;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
-            model.layers[il].ffn_gate_inp,
+            router_w,
             model.layers[il].ffn_up_exps,
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
@@ -1256,13 +1351,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
-        ggml_tensor * ffn_shexp =
-            build_ffn(cur,
+        ggml_tensor * ffn_shexp = nullptr;
+        if ((size_t) il < q4m.shexp_gate_up.size() && q4m.shexp_gate_up[il] != nullptr && (!loras || loras->empty())) {
+            ggml_tensor * gu = build_lora_mm(q4m.shexp_gate_up[il], cur);
+            const int64_t n_half = gu->ne[0] / 2;
+            ggml_tensor * g = ggml_view_2d(ctx0, gu, n_half, gu->ne[1], gu->nb[1], 0);
+            ggml_tensor * u = ggml_view_2d(ctx0, gu, n_half, gu->ne[1], gu->nb[1], n_half * gu->nb[0]);
+            ffn_shexp = ggml_swiglu_split(ctx0, g, u);
+            ffn_shexp = build_lora_mm(model.layers[il].ffn_down_shexp, ffn_shexp);
+        } else {
+            ffn_shexp = build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,
                 model.layers[il].ffn_gate_shexp, NULL,
                 model.layers[il].ffn_down_shexp, NULL,
                 NULL,
                 LLM_FFN_SILU, LLM_FFN_PAR, il);
+        }
         cb(ffn_shexp, "ffn_shexp", il);
 
         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)

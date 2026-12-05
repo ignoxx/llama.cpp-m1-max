@@ -2248,7 +2248,10 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
 }
 
 ggml_tensor * llama_model::build_lm_head_sign_q8_0(const ggml_tensor * output_w, int64_t n_vocab_unpadded) {
-    if (!output_w || !output_w->buffer || output_w->type != GGML_TYPE_Q8_0 || output_w->ne[0] % 32 != 0 ||
+    if (!output_w || !output_w->buffer ||
+            (output_w->type != GGML_TYPE_Q8_0 && output_w->type != GGML_TYPE_Q6_K) ||
+            output_w->ne[0] % 32 != 0 ||
+            (output_w->type == GGML_TYPE_Q6_K && output_w->ne[0] % 256 != 0) ||
             n_vocab_unpadded <= 0 || n_vocab_unpadded > output_w->ne[1]) {
         return nullptr;
     }
@@ -2256,7 +2259,7 @@ ggml_tensor * llama_model::build_lm_head_sign_q8_0(const ggml_tensor * output_w,
     const int64_t ne0     = output_w->ne[0];
     const int64_t nb      = ne0 / 32;
     const int64_t n_tiles = (n_vocab_unpadded + 31) / 32;
-    const size_t  row_bytes = output_w->nb[1]; // nb * 34
+    const size_t  row_bytes = output_w->nb[1];
 
     ggml_init_params params = {
         /*.mem_size   =*/ ggml_tensor_overhead(),
@@ -2280,32 +2283,59 @@ ggml_tensor * llama_model::build_lm_head_sign_q8_0(const ggml_tensor * output_w,
     ggml_backend_tensor_get(output_w, raw.data(), 0, raw.size());
 
     std::vector<uint32_t> packed((size_t) n_tiles * (size_t) (nb + 1) * 32, 0u);
-    for (int64_t r = 0; r < n_vocab_unpadded; ++r) {
-        const int64_t tile = r / 32;
-        const int64_t lane = r % 32;
-        const uint8_t * brow = raw.data() + (size_t) r * row_bytes;
-        uint32_t * tile_base = packed.data() + (size_t) tile * (size_t) (nb + 1) * 32;
-        double norm2 = 0.0;
-        for (int64_t b = 0; b < nb; ++b) {
-            const uint8_t * blk = brow + (size_t) b * 34;
-            ggml_fp16_t dh;
-            memcpy(&dh, blk, sizeof(dh));
-            const float d = ggml_fp16_to_fp32(dh);
-            const int8_t * qs = (const int8_t *) (blk + 2);
-            uint32_t mask = 0;
-            int32_t sum_sq = 0;
-            for (int j = 0; j < 32; ++j) {
-                const int8_t q = qs[j];
-                if (q >= 0) {
-                    mask |= (1u << j);
+    if (output_w->type == GGML_TYPE_Q8_0) {
+        for (int64_t r = 0; r < n_vocab_unpadded; ++r) {
+            const int64_t tile = r / 32;
+            const int64_t lane = r % 32;
+            const uint8_t * brow = raw.data() + (size_t) r * row_bytes;
+            uint32_t * tile_base = packed.data() + (size_t) tile * (size_t) (nb + 1) * 32;
+            double norm2 = 0.0;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t * blk = brow + (size_t) b * 34;
+                ggml_fp16_t dh;
+                memcpy(&dh, blk, sizeof(dh));
+                const float d = ggml_fp16_to_fp32(dh);
+                const int8_t * qs = (const int8_t *) (blk + 2);
+                uint32_t mask = 0;
+                int32_t sum_sq = 0;
+                for (int j = 0; j < 32; ++j) {
+                    const int8_t q = qs[j];
+                    if (q >= 0) {
+                        mask |= (1u << j);
+                    }
+                    sum_sq += (int32_t) q * (int32_t) q;
                 }
-                sum_sq += (int32_t) q * (int32_t) q;
+                tile_base[(size_t) b * 32 + lane] = mask;
+                norm2 += (double) d * (double) d * (double) sum_sq;
             }
-            tile_base[(size_t) b * 32 + lane] = mask;
-            norm2 += (double) d * (double) d * (double) sum_sq;
+            const float rnorm = sqrtf((float) norm2);
+            memcpy(&tile_base[(size_t) nb * 32 + lane], &rnorm, sizeof(float));
         }
-        const float rnorm = sqrtf((float) norm2);
-        memcpy(&tile_base[(size_t) nb * 32 + lane], &rnorm, sizeof(float));
+    } else {
+        const auto * traits = ggml_get_type_traits(output_w->type);
+        std::vector<float> row_f32((size_t) ne0);
+        for (int64_t r = 0; r < n_vocab_unpadded; ++r) {
+            const int64_t tile = r / 32;
+            const int64_t lane = r % 32;
+            const uint8_t * brow = raw.data() + (size_t) r * row_bytes;
+            uint32_t * tile_base = packed.data() + (size_t) tile * (size_t) (nb + 1) * 32;
+            traits->to_float(brow, row_f32.data(), ne0);
+            double norm2 = 0.0;
+            for (int64_t b = 0; b < nb; ++b) {
+                uint32_t mask = 0;
+                const float * p = row_f32.data() + b * 32;
+                for (int j = 0; j < 32; ++j) {
+                    const float v = p[j];
+                    if (v >= 0.0f) {
+                        mask |= (1u << j);
+                    }
+                    norm2 += (double) v * (double) v;
+                }
+                tile_base[(size_t) b * 32 + lane] = mask;
+            }
+            const float rnorm = sqrtf((float) norm2);
+            memcpy(&tile_base[(size_t) nb * 32 + lane], &rnorm, sizeof(float));
+        }
     }
 
     ggml_backend_tensor_set(dst, packed.data(), 0, ggml_nbytes(dst));

@@ -12235,13 +12235,18 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    const float post_scale = comb ? 0.0f : ggml_get_op_params_f32(dst, 0);
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
         const int64_t idst   = (ir / n_embd) % hc;
         const int64_t it     = ir / (n_embd * hc);
 
         const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float pv       = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        if (post_scale != 0.0f) {
+            pv = post_scale / (1.0f + expf(-pv));
+        }
 
         float sum = xv * pv;
         if (comb) {
