@@ -1108,6 +1108,146 @@ static const std::vector<ggml_op> ops_mul_mat_id_situ        = { GGML_OP_MUL_MAT
 static const std::vector<ggml_op> ops_moe_down_conv          = { GGML_OP_MUL_MAT_ID, GGML_OP_SSM_CONV_STEP };
 static const std::vector<ggml_op> ops_mul_mat_id_swiglu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_sigmoid_scale_hc_post  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_silu_mul_mat           = { GGML_OP_UNARY, GGML_OP_MUL_MAT };
+
+// UNARY (SILU) + MUL_MAT (BF16, ne00 % 128 == 0, decode): fuses silu(x) into BF16 mat-vec
+static bool ggml_metal_fusion_check_silu_mul_mat(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * silu = nodes[0];
+    const ggml_tensor * mm   = nodes[1];
+
+    if (silu->op != GGML_OP_UNARY || mm->op != GGML_OP_MUL_MAT) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    if (mm->src[1] != silu) {
+        return false;
+    }
+
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = silu->src[0];
+    if (!w || !x || w->type != GGML_TYPE_BF16 || x->type != GGML_TYPE_F32 ||
+        silu->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (w->ne[0] % 128 != 0 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        x->ne[2] != 1 || x->ne[3] != 1 || x->ne[1] > 4 ||
+        ggml_is_transposed(w) || x->nb[0] != ggml_type_size(x->type) || !ggml_is_contiguous(mm)) {
+        return false;
+    }
+
+    if (ggml_get_src_scale(mm, 0) != nullptr) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 1] };
+    if (!ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 2, fusion->ops.data(), outputs, 1)) {
+        return false;
+    }
+
+    return true;
+}
+static const std::vector<ggml_op> ops_mmid_reduce_4 = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+};
+static const std::vector<ggml_op> ops_mmid_reduce_6 = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+};
+static const std::vector<ggml_op> ops_mmid_reduce_8 = {
+    GGML_OP_MUL_MAT_ID, GGML_OP_MUL,
+    GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_VIEW,
+    GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD, GGML_OP_ADD
+};
+
+// MUL_MAT_ID (Q6_K) + MOE_REDUCE (MUL + VIEWs + ADDs): fuses down_exps + weighted expert reduction into one kernel
+static bool ggml_metal_fusion_check_mul_mat_id_reduce(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(nodes);
+
+    const int raw_start = node_idxs[idx];
+    const int raw_count = (int) fusion->ops_all.size();
+    if (raw_start < 0 || raw_start + raw_count > gf->n_nodes) {
+        return false;
+    }
+
+    const ggml_tensor * mm = gf->nodes[raw_start];
+    if (mm->op != GGML_OP_MUL_MAT_ID || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    const ggml_tensor * ids  = mm->src[2];
+    if (!src0 || !src1 || !ids ||
+        (src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q4_K) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        src0->ne[3] != 1 || src1->ne[3] != 1 || src0->ne[0] % 256 != 0 ||
+        ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(mm) ||
+        ids->ne[1] > 8) {
+        return false;
+    }
+
+    // match the trailing MOE_REDUCE starting at raw_start + 1
+    std::vector<ggml_op> sub_ops(fusion->ops_all.begin() + 1, fusion->ops_all.end());
+    ggml_metal_moe_reduce_match match;
+    if (!ggml_metal_fusion_match_moe_reduce(gf, raw_start + 1, sub_ops, &match)) {
+        return false;
+    }
+
+    if (match.experts != mm) {
+        return false;
+    }
+
+    // verify non-empty node span matches expected fusion ops count
+    if (node_idxs[idx + (int) fusion->ops.size() - 1] != raw_start + raw_count - 1) {
+        return false;
+    }
+
+    // verify mm has no consumers outside the fused subgraph
+    int raw_idxs[GGML_METAL_FUSION_MAX];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+    }
+    const int outputs[1] = { raw_start + raw_count - 1 };
+    if (!ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 1)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (!src0->data || !src1->data || !ids->data || !match.weights->data || !match.dst->data) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(match.dst, src1) || ggml_metal_fusion_overlap(match.dst, match.weights)) {
+            return false;
+        }
+    }
+
+    return true;
+}
 
 // MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU): fuses separate gate_exps + up_exps + SwiGLU into one kernel
 static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
@@ -1289,6 +1429,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MOE_DOWN_CONV,         ops_moe_down_conv,         {}, true,  ggml_metal_fusion_check_moe_down_conv },
     { GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU,     ops_mul_mat_id_swiglu,     {}, true,  ggml_metal_fusion_check_mul_mat_id_swiglu },
     { GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, ops_sigmoid_scale_hc_post, {}, false, ggml_metal_fusion_check_sigmoid_scale_hc_post },
+    { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_8,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
+    { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_6,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
+    { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_4,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
+    { GGML_METAL_FUSION_SILU_MUL_MAT,          ops_silu_mul_mat,          {}, true,  ggml_metal_fusion_check_silu_mul_mat },
 };
 
 // ---- alloc deps -----------------------------------------------------------

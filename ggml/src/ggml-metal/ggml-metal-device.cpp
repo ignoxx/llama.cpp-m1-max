@@ -1581,6 +1581,60 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_reduce(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q6_K || op->src[0]->type == GGML_TYPE_Q4_K);
+
+    const bool is_q4 = op->src[0]->type == GGML_TYPE_Q4_K;
+    const int nsg = is_q4 ? N_SG_Q4_K : N_SG_Q6_K;
+    const char * base = is_q4 ? "kernel_mul_mv_id_reduce_q4_K_f32" : "kernel_mul_mv_id_reduce_q6_K_f32";
+    char name[256];
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+        ggml_metal_cv_set_int16(cv, nsg,   FC_MUL_MV + 0);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 2);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 3);
+        ggml_metal_cv_set_int16(cv, 1,     FC_MUL_MV + 4);
+        ggml_metal_cv_set_bool (cv, false, FC_MUL_MV + 5);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = is_q4 ? N_R0_Q4_K : N_R0_Q6_K;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 0;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_silu_bf16(ggml_metal_library_t lib) {
+    const int nsg = 4;
+    const char * base = "kernel_mul_mv_silu_bf16_f32";
+    char name[256];
+    snprintf(name, 256, "%s_nsg=%d", base, nsg);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int16(cv, nsg, FC_MUL_MV + 0);
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+        ggml_metal_cv_free(cv);
+    }
+
+    res.nr0  = 2;
+    res.nr1  = 1;
+    res.nsg  = nsg;
+    res.smem = 0;
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_moe_down_conv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_IQ4_NL || op->src[0]->type == GGML_TYPE_Q8_0 || op->src[0]->type == GGML_TYPE_Q4_0);
 

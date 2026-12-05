@@ -20,7 +20,7 @@ struct ggml_metal_device_props;
 
 // the maximum number of nodes that can be fused in a single kernel
 // (also the maximum length of a packed fusion group during graph optimization)
-#define GGML_METAL_FUSION_MAX 16
+#define GGML_METAL_FUSION_MAX 24
 
 typedef enum ggml_metal_fusion_mode {
     // structural checks for the graph optimizer, which runs before the graph tensors are allocated (weights
@@ -50,6 +50,8 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MOE_DOWN_CONV,     // MUL_MAT_ID (IQ4_NL/Q8_0) + SSM_CONV_STEP (MoE reduce + conv + res + state)
     GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU, // MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU)
     GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, // UNARY (sigmoid) + SCALE + DSV4_HC_POST (nocomb)
+    GGML_METAL_FUSION_MUL_MAT_ID_REDUCE, // MUL_MAT_ID (Q6_K/Q4_K) + MOE_REDUCE (MUL + VIEWs + ADDs)
+    GGML_METAL_FUSION_SILU_MUL_MAT,      // UNARY (silu) + MUL_MAT (BF16, small-K decode)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

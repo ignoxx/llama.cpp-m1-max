@@ -918,13 +918,57 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions, and UNARY(sigmoid)+MUL, anchor at the unary node
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions, UNARY(sigmoid)+MUL, and UNARY(silu)+MUL_MAT(BF16), anchor at the unary node
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
-        (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
+        (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS ||
+         ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID ||
+         ggml_get_unary_op(op) == GGML_UNARY_OP_SILU)) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SILU_MUL_MAT) {
+            ctx->count_fusions(fusion);
+            ggml_tensor * mm = ctx->node(idx + 1);
+            ggml_tensor * w  = mm->src[0];
+            ggml_tensor * x  = op->src[0];
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_silu_bf16(ctx->lib);
+            const int nr0 = pipeline.nr0;
+            const int nsg = pipeline.nsg;
+
+            ggml_metal_kargs_mul_mv args = {
+                /*.ne00 =*/ (int32_t) w->ne[0],
+                /*.ne01 =*/ (int32_t) w->ne[1],
+                /*.ne02 =*/ (int32_t) w->ne[2],
+                /*.nb00 =*/ w->nb[0],
+                /*.nb01 =*/ w->nb[1],
+                /*.nb02 =*/ w->nb[2],
+                /*.nb03 =*/ w->nb[3],
+                /*.ne10 =*/ (int32_t) x->ne[0],
+                /*.ne11 =*/ (int32_t) x->ne[1],
+                /*.ne12 =*/ (int32_t) x->ne[2],
+                /*.nb10 =*/ x->nb[0],
+                /*.nb11 =*/ x->nb[1],
+                /*.nb12 =*/ x->nb[2],
+                /*.nb13 =*/ x->nb[3],
+                /*.ne0  =*/ (int32_t) mm->ne[0],
+                /*.ne1  =*/ (int32_t) mm->ne[1],
+                /*.nr0  =*/ nr0,
+                /*.r2   =*/ 1,
+                /*.r3   =*/ 1,
+            };
+
+            ggml_metal_encoder_t enc = ctx->enc;
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),  1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),  2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mm), 3);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (w->ne[1] + nr0*nsg - 1)/(nr0*nsg), x->ne[1], 1, 32, nsg, 1);
+            return 2;
         }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST) {
             ctx->count_fusions(fusion);
@@ -4150,6 +4194,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     } else {
         static const bool situ_disable   = getenv("GGML_METAL_MMID_SITU_DISABLE") && atoi(getenv("GGML_METAL_MMID_SITU_DISABLE")) != 0;
         static const bool swiglu_disable = getenv("GGML_METAL_MMID_SWIGLU_DISABLE") && atoi(getenv("GGML_METAL_MMID_SWIGLU_DISABLE")) != 0;
+        static const bool reduce_disable = getenv("GGML_METAL_MMID_REDUCE_DISABLE") && atoi(getenv("GGML_METAL_MMID_REDUCE_DISABLE")) != 0;
         static const bool mdc_disable    = getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE") && atoi(getenv("GGML_METAL_MOE_DOWN_CONV_DISABLE")) != 0;
         static const bool ind_enabled    = !getenv("GGML_METAL_MV_ID_IND") || atoi(getenv("GGML_METAL_MV_ID_IND")) != 0;
         static std::atomic<uint32_t> ind_slot_counter{0};
@@ -4161,6 +4206,50 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         const ggml_metal_fusion * fusion = ctx->use_fusion()
                 ? ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse_mmid)
                 : nullptr;
+        if (!reduce_disable && fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_ID_REDUCE) {
+            ctx->count_fusions(fusion);
+            ggml_tensor * mul = ctx->node(idx + 1);
+            ggml_tensor * dst = ctx->node(idx + n_fuse_mmid - 1);
+            ggml_tensor * wts = mul->src[1];
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_reduce(lib, op);
+            const int nr0 = pipeline.nr0;
+            const int nsg = pipeline.nsg;
+
+            ggml_metal_kargs_mul_mv_id args = {
+                /*.nei0 =*/ ne20,
+                /*.nei1 =*/ ne21,
+                /*.nbi1 =*/ nb21,
+                /*.ne00 =*/ ne00,
+                /*.ne01 =*/ ne01,
+                /*.ne02 =*/ ne02,
+                /*.nb00 =*/ nb00,
+                /*.nb01 =*/ nb01,
+                /*.nb02 =*/ nb02,
+                /*.ne10 =*/ ne10,
+                /*.ne11 =*/ ne11,
+                /*.ne12 =*/ ne12,
+                /*.ne13 =*/ ne13,
+                /*.nb10 =*/ nb10,
+                /*.nb11 =*/ nb11,
+                /*.nb12 =*/ nb12,
+                /*.ne0  =*/ (int32_t) dst->ne[0],
+                /*.ne1  =*/ (int32_t) dst->ne[1],
+                /*.nb1  =*/ dst->nb[1],
+                /*.nr0  =*/ nr0,
+            };
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0,                      1);
+            ggml_metal_encoder_set_buffer  (enc, bid_src1,                      2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(dst), 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src2,                      4);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(wts), 5);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), 1, ne21, 32, nsg, 1);
+            return n_fuse_mmid;
+        }
         if (!swiglu_disable && fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU) {
             ctx->count_fusions(fusion);
             ggml_tensor * mm1 = ctx->node(idx + 1);
