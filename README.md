@@ -1,19 +1,38 @@
 # llama.cpp — Apple M1 Max (32 GB / 24-Core GPU) Edition
 
-> **Custom Metal-fused `llama.cpp` fork** tuned for **Inkling 2 Mini** on a **MacBook Pro 14" Apple M1 Max (24-core GPU, 32 GB unified memory, 400 GB/s, 48 MB SLC)**.
+> **Unified Metal-fused `llama.cpp` runtime** tuned for **Apple M1 Max (24-core GPU, 32 GB unified memory, 400 GB/s, 48 MB SLC)** across **Qwen4-35B-A3B**, **Inkling 2 Mini**, and **LFM2.5-24B-A2B**.
 >
-> Default-on optimizations are **lossless**: same weights and quantization, identical perplexity (`PPL = 8.5911`), and 1,600/1,600 bit-exact greedy tokens against the unfused path. Lossy options (MoE pruning, Hadamard quantization) are opt-in only.
+> All default-on optimizations are **100% lossless**: identical weights, quantization, and perplexity (`Qwen4 2-chunk PPL = 8.3761 +/- 1.02484`, exact 5-digit parity; `Inkling 2 Mini` 1,600/1,600 bit-exact greedy tokens). Lossy options are opt-in only.
+
+## Architecture (3 Layers)
+
+1. **Layer 1 — General M1 Max Metal Core** (`ggml/src/ggml-metal/`): Fused & vectorized Metal kernels that benefit all models (`Q4_K`/`Q6_K` vectorized matvec & MoE fusions, `SILU+BF16` matvec, `LM_HEAD_SCREEN`, `SSM_CONV` 256-thread decode, `GATED_DELTA_NET` `float4`, `fa_gqa`).
+2. **Layer 2 — Thin Model Adapters** (`src/models/qwen4exp.cpp`, `src/models/inkling2.cpp`): Architecture-specific load-time transforms & graph cleanups, gated behind env toggles.
+3. **Layer 3 — Profiles & Tooling** (`m1-max/serve.sh`, `m1-max/profiles/*.sh`, `m1-max/bench-gate.sh`): Single `http://127.0.0.1:8085/v1` launcher (`model: "local"`), per-model profiles, and benchmark/PPL gate.
 
 ## Target Machine
 
 | Spec | Value |
 |---|---|
 | **Chip** | Apple M1 Max (`MTLGPUFamilyApple7`) |
-| **GPU** | 24-core GPU (48 MB System-Level Cache) |
-| **Memory** | 32 GB Unified Memory (400 GB/s) |
-| **Primary Workload** | Long-running, long-context inference (up to 128K ctx) with speculative decoding (DFlash2 draft) |
+| **GPU** | 24-core GPU (7.8 TFLOPS FP16, 48 MB System-Level Cache) |
+| **Memory** | 32 GB Unified Memory (400 GB/s, 26.8 GiB Metal working set) |
+| **Primary Workload** | Long-context local coding & agentic inference (up to 128K ctx) with lossless speculative decoding |
 
-## Performance (Inkling 2 Mini, `-fa 1 -ngl 99 -lm mlock`)
+## Performance
+
+### Qwen4-35B-A3B (`Q4_K_M`, `q8_0` KV, `-fa 1`)
+
+| Benchmark | Upstream (`2b11d5586`) | This fork (`main`) | Gain |
+|---|---:|---:|---:|
+| **Prefill (`pp512`, warm)** | 477.4 t/s | **562–577 t/s** | **+17.8% – +20.9%** |
+| **Decode — standard (`tg64`)** | 45.67 t/s | **47.55 t/s** | **+4.1%** |
+| **Decode — greedy (`tg64`, `LM_HEAD_SCREEN`)** | 45.67 t/s | **51.75 t/s** | **+13.3%** |
+| **Decode — lossless MTP (`draft-mtp K=2`, fresh code)** | 45.67 t/s | **58.97 t/s** *(74.3% accept)* | **+29.1%** |
+| **Decode — lossless `ngram-mod,draft-mtp` (code edit)** | 45.67 t/s | **116.02 t/s** *(97.3% accept)* | **+154% (2.54×)** |
+| **GPU dispatches / decode token** | 2,304 | **~1,784** | **−520 (−22.6%)** |
+
+### Inkling 2 Mini (`-fa 1 -ngl 99 -lm mlock`)
 
 | Benchmark | Stock `llama.cpp` | Pre-tuning fork (`115b307eb`) | This fork (`main`) |
 |---|---:|---:|---:|
@@ -23,42 +42,41 @@
 | **Long-ctx decode (`tg64 @ 32K`, f16 KV)** | — | 33.6 t/s | **36.6 t/s** ¹ |
 | **Long-ctx verify (`pp8 @ 32K`, f16 KV)** | — | 84.3 t/s | **88.5 t/s** ¹ |
 
-¹ Measured at `b2ab871a8`. Not re-measured since; later commits only add work-saving changes on these paths.
-
-GPU dispatches per decode token: **2,028 → 988**.
+¹ Measured at `b2ab871a8`. GPU dispatches per decode token: **2,028 → 988**.
 
 ## Key Optimizations
 
-**Fused decode kernels (Metal)**
-- `MUL_MAT_ID + GLU (SITU)` for IQ4_NL, Q8_0 and Q4_0 experts: gate and up projections in one pass.
-- `MOE_DOWN_CONV`: expert down-projection fused with the expert sum and the short-conv step (−96 dispatches/tok).
-- `ATTN_OUT_CONV`: attention `wo` mat-vec + sigmoid gate + causal post-conv + residual + state store in one kernel.
-- `SSM_CONV_STEP_NORM` writes normalized F16 K/V straight into the KV cache (−96 `SET_ROWS`/tok).
-- `REL_BIAS_TABLE` fuses the relative-position L2 clip and tau scale, and only computes the active position bins.
-- `depth_mix + norm`, `gate_mix + norm`, `rms_norm_pair`, `UNARY(sigmoid) + MUL`.
-- Vectorized Q8_0 and small-K / skinny-N mat-vec kernels (64-bit loads, half4 ALU, FP32 accumulation).
+**Layer 1 — General Metal Kernels & Fusions**
+- **Vectorized `Q4_K` & `Q6_K` matvec / dequant**: 128-bit `float4` activation loads, 64-bit `ushort4` / `ushort2` quant loads, hardware `dot()`, and vectorized `dequantize_q4_K` (`uchar4` + `float4` FMA).
+- **Fused MoE `Q4_K` `MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(SWIGLU)`**: Zero extra RAM, reads activations once (`GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU`).
+- **Fused MoE `Q6_K`/`Q4_K` `MUL_MAT_ID(down_exps) + MOE_REDUCE`**: Eliminates intermediate `[n_embd, 8]` writes; `Q4_K` `nb==2` runs 2 experts/simdgroup for 100% SIMD utilization (`GGML_METAL_FUSION_MUL_MAT_ID_REDUCE`).
+- **Fused `UNARY(SILU) + MUL_MAT(BF16)`**: Inline SiLU in BF16 decode matvec (`NR0=2, NSG=4`, `GGML_METAL_FUSION_SILU_MUL_MAT`).
+- **`SSM_CONV` 256-thread decode dispatch**: Fixes 1-thread-per-threadgroup decode dispatch (3.1% → 100% SIMD utilization) for DeltaNet/Mamba/LFM2.
+- **Vectorized `GATED_DELTA_NET` (`NSG=4`, `S_v=128`)**: 128-bit `float4` state/K/Q loads & stores and register-cached `K`.
+- **Gated `DSV4_HC_POST`**: Inline `2 * sigmoid(inject)` in Metal & CPU (`−160` dispatches/tok on Qwen4).
+- **`BF16` few-row MMA threshold lowered `4 → 3`**: Cuts `pp3` verify latency (`75.2 → 80.0 tok/s`).
+- **`LM_HEAD_SCREEN` (`Q8_0` & `Q6_K`)**: 1-bit popcount screen + exact rescore of top candidates (~3.4× faster `output.weight`: `1.52 ms → 0.45 ms`), strictly gated to greedy argmax (`n_tokens <= 8`).
+- **Inkling 2 Mini fused kernels**: `MUL_MAT_ID + GLU (SITU)`, `MOE_DOWN_CONV`, `ATTN_OUT_CONV`, `SSM_CONV_STEP_NORM`, `REL_BIAS_TABLE`, `depth_mix/gate_mix + norm`, `rms_norm_pair`, `UNARY(sigmoid) + MUL`, `fa_gqa`, indirect MoE verify.
 
-**LM head**
-- `LM_HEAD_SCREEN`: a 4-bit popcount screen of the vocabulary followed by an exact Q8_0 rescore of the candidates. It is about 3.3× faster than the full head and is used only for greedy argmax with 1–2 rows. Larger verify batches use the shared-weight `mul_mv_mma` path.
+**Layer 2 — Model Adapters (Load-time & Graph)**
+- **Qwen4 (`qwen4exp.cpp`)**: MoE router `F32 → F16` (`−42 MB/tok`), pre-scaled `hc_*_norm` (`1/hc`, bit-exact, `−80` `SCALE` dispatches/tok), stacked `ffn_gate_up_shexp` (`−40` dispatches/tok), and MTP catch-up `output.weight` skip when `n_outputs == 0`.
+- **Inkling 2 (`inkling2.cpp`)**: Stacked `attn_qgrs`, F16 loop controllers & MoE router, zero-copy recurrent history, prefill output trim.
 
-**Load-time weight transforms**
-- Stacked `attn_qgrs` projection: `wq + wqkv_gate + attn_rel + attn_sink_proj` (+ SWA pass-0 `wk + wv`) in one matmul with zero-copy views.
-- Loop controllers and MoE router (`ffn_gate_inp`) converted to F16 (−28 MB read per token, same PPL).
-
-**Speculative verify (DFlash2)**
-- `fa_gqa` attention for verify batches: GQA on the simdgroup matrix units, with f16 or q8_0 K/V. It is 1.4–3× faster than the vec kernel on long caches.
-- Indirect MoE verify (on by default): GPU-compacted expert lists, so each active expert's weights are read once per batch. Covers IQ4_NL and the Q8_0 tail layers (`blk.20–23`), and the compacted list is shared between gate_up and down.
-- Calibrated D-cut draft-length buckets and draft skipping when the predicted acceptance rate is low.
-
-**Graph / state**
-- Zero-copy recurrent history on 1-token decode (skips 48 `GET_ROWS`/tok), also with multi-slot `-np N`.
-- Empty state fills skipped and prefill output trimmed.
-
-## Build (macOS / Apple Silicon)
+## Build & Run (macOS / Apple Silicon)
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 10 --target llama-server llama-bench llama-cli
+cmake -B build-release -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_OPENSSL=OFF -DGGML_METAL_EMBED_LIBRARY=ON
+cmake --build build-release -j8 --target llama-server llama-bench llama-perplexity llama-quantize
+```
+
+Launch any configured profile on `http://127.0.0.1:8085/v1` (`model: "local"`):
+
+```bash
+./m1-max/serve.sh qwen4              # Qwen4-35B-A3B Q4_K_M (zero-VRAM ngram-mod spec; QWEN4_MTP=1 for native MTP)
+./m1-max/serve.sh inkling-derisk     # Inkling 2 Mini Derisked
+./m1-max/serve.sh lfm-unc            # LFM2.5-24B-A2B Uncensored Q6_K
+./m1-max/bench-gate.sh qwen4         # Benchmark + PPL parity gate
 ```
 
 ## Runtime Switches (A/B & Debugging)
@@ -67,8 +85,14 @@ All are env vars. Set to `1` unless noted.
 
 | Disable a default-on optimization | |
 |---|---|
+| `GGML_METAL_MMID_SWIGLU_DISABLE` | fused `Q4_K` `MUL_MAT_ID(gate+up) + SwiGLU` |
+| `GGML_METAL_MMID_REDUCE_DISABLE` | fused `Q6_K`/`Q4_K` `MUL_MAT_ID(down) + MOE_REDUCE` |
+| `GGML_METAL_SILU_MM_DISABLE` | fused `UNARY(SILU) + MUL_MAT(BF16)` |
+| `LLAMA_QWEN4_ROUTER_F32` | keep Qwen4 MoE router in F32 |
+| `LLAMA_QWEN4_SHEXP_UNSTACKED` | keep Qwen4 shared-expert `gate`/`up` separate |
+| `LLAMA_QWEN4_HC_NORM_UNSCALED` | disable pre-scaled `hc_*_norm` |
 | `LLAMA_QGRS_DISABLE` | stacked `attn_qgrs` projection |
-| `GGML_METAL_MMID_SITU_DISABLE` | fused `MUL_MAT_ID + GLU` |
+| `GGML_METAL_MMID_SITU_DISABLE` | fused `MUL_MAT_ID + GLU (SITU)` |
 | `GGML_METAL_MOE_DOWN_CONV_DISABLE` | fused expert down + sum + conv |
 | `LLAMA_ATTN_OUT_CONV_DISABLE` | fused attention output + post-conv |
 | `LLAMA_KV_FUSE_DISABLE` | direct K/V cache store |
@@ -79,12 +103,14 @@ All are env vars. Set to `1` unless noted.
 | `LLAMA_LM_HEAD_SCREEN_DISABLE` | screened LM head (`_FORCE` forces it on) |
 | `LLAMA_HIST_COPY_FORCE` | zero-copy history (forces the copy) |
 | `LLAMA_PREFILL_TRIM_DISABLE` | prefill output trim |
-| `LLAMA_INKLING_ROUTER_F32` | keep the MoE router in F32 |
+| `LLAMA_INKLING_ROUTER_F32` | keep Inkling MoE router in F32 |
 | `GGML_METAL_MV_ID_IND=0` | indirect MoE verify |
-| `GGML_METAL_FA_MMA=0` | `fa_gqa` verify attention (`GGML_METAL_FA_MMA_MIN_KV` sets the cache-length threshold) |
+| `GGML_METAL_FA_MMA=0` | `fa_gqa` verify attention (`GGML_METAL_FA_MMA_MIN_KV` sets cache threshold) |
 
 | Opt-in / tuning | |
 |---|---|
+| `QWEN4_MTP=1` | enable native `mtp-Qwen4-35B-A3B-Q4_K_M.gguf` (+1.5 GiB VRAM) in `qwen4.sh` |
+| `QWEN4_CONTEXT_WINDOW` | override Qwen4 context size (default `131072`) |
 | `LLAMA_MOE_PRUNE_RATIO`, `LLAMA_MOE_PRUNE_MIN_K` | **lossy** MoE expert pruning |
 | `LLAMA_INKLING_TURBO=1\|2\|3` | **lossy**: drop the weakest experts in late layers |
 | `LLAMA_QUANT_HADAMARD` (`_NO_WO`) | Hadamard-rotated quantization in `llama-quantize` |
