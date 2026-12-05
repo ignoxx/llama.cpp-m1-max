@@ -173,12 +173,12 @@ void llama_model_inkling2::post_load_data() {
                 layer.wq->ne[0] == layer.wqkv_gate->ne[0] &&
                 layer.wq->ne[0] == layer.attn_rel->ne[0] &&
                 layer.wq->ne[0] == layer.attn_sink_proj->ne[0] &&
-                !get_w_scale(layer.wq) && !get_w_scale(layer.wqkv_gate) &&
-                !get_w_scale(layer.attn_rel) && !get_w_scale(layer.attn_sink_proj)) {
+                !w_scales.get(layer.wq) && !w_scales.get(layer.wqkv_gate) &&
+                !w_scales.get(layer.attn_rel) && !w_scales.get(layer.attn_sink_proj)) {
             const bool stack_kv = hparams.is_swa(il) &&
                     layer.wq->type == layer.wk->type && layer.wq->type == layer.wv->type &&
                     layer.wq->ne[0] == layer.wk->ne[0] && layer.wq->ne[0] == layer.wv->ne[0] &&
-                    !get_w_scale(layer.wk) && !get_w_scale(layer.wv);
+                    !w_scales.get(layer.wk) && !w_scales.get(layer.wv);
             if (stack_kv) {
                 const int64_t n_all = layer.wq->ne[1] + layer.wqkv_gate->ne[1] + layer.attn_rel->ne[1] +
                         layer.attn_sink_proj->ne[1] + layer.wk->ne[1] + layer.wv->ne[1];
@@ -566,7 +566,7 @@ void llama_model_inkling2::graph::ane_proj(ggml_tensor * const * x, int n_x, ggm
     // the ANE takes plain weights only, and needs a GPU share worth overlapping
     bool use_ane = n_ane > 0 && n_tokens >= n_ane + 64 && (!loras || loras->empty()) && n_w <= GGML_ANE_MAX_W;
     for (int j = 0; use_ane && j < n_w; ++j) {
-        use_ane = !model.get_w_scale(w[j]) && build_hadamard_input(w[j], x[w_in[j]]) == x[w_in[j]] && w[j]->ne[1] % 4 == 0;
+        use_ane = !model.w_scales.get(w[j]) && build_hadamard_input(w[j], x[w_in[j]]) == x[w_in[j]] && w[j]->ne[1] % 4 == 0;
     }
     if (!use_ane) {
         for (int j = 0; j < n_w; ++j) {
@@ -931,7 +931,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         sinks = zero;
 
         cur = build_attn(inp,
-                nullptr, nullptr, nullptr,
+                nullptr, nullptr,
                 Qcur, Kcur, Vcur, table, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         // the first layer of each block starts a new residual stream, the other layers add it here
