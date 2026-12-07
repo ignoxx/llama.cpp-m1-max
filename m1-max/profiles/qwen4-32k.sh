@@ -1,0 +1,29 @@
+# Qwen4-35B-A3B Q4_K_M (32K, q8_0 KV, 411 MB Q8_0 DFlash-2 + n-gram spec, greedy default for extraction/scraping)
+MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
+DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
+SLOTS="$HOME/.cache/qwen4-32k-slots"
+mkdir -p "$SLOTS"
+
+EXTRA_ARGS=(
+  --fit off
+  -c "${QWEN4_CONTEXT_WINDOW:-32768}" -np 1 -b 2048 -ub 512
+  -ctk q8_0 -ctv q8_0
+  --cache-ram 0
+  --slot-save-path "$SLOTS"
+  --temp 0.0
+)
+
+if [[ -f "$DFLASH2_MODEL" ]]; then
+  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-0}"
+  EXTRA_ARGS+=(
+    -md "$DFLASH2_MODEL"
+    --spec-type ngram-mod,draft-dflash2
+    --spec-draft-n-max "${QWEN4_DFLASH2_N:-4}"
+    --spec-draft-p-min 0
+    -ngld 99
+  )
+else
+  EXTRA_ARGS+=(
+    --spec-type ngram-mod
+  )
+fi
