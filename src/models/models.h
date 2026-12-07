@@ -2689,7 +2689,6 @@ struct llama_model_inkling2 : public llama_model_base {
     std::unordered_map<int, ggml_tensor *> attn_qgrs;
     // MoE router weights converted from F32 to F16 in post_load_data() to halve decode bandwidth (28.3 MB/tok saved)
     std::unordered_map<const ggml_tensor *, ggml_tensor *> router_f16;
-    ggml_tensor * lm_head_sign = nullptr;
 
     void post_load_data() override;
 
@@ -3206,7 +3205,6 @@ struct llama_model_qwen4exp : public llama_model_base {
     std::unordered_map<const ggml_tensor *, ggml_tensor *> router_f16;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> hc_norm_scaled;
     std::vector<ggml_tensor *> shexp_gate_up;
-    ggml_tensor * lm_head_sign = nullptr;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

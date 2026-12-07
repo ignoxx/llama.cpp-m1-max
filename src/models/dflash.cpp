@@ -619,7 +619,20 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    const auto * model_other = (!model.output && cparams.ctx_other) ? llama_get_model(cparams.ctx_other) : nullptr;
+    const char * env_dcut = getenv("LLAMA_DFLASH2_DCUT");
+    const bool dcut_disabled = env_dcut && atoi(env_dcut) == 0;
+    // DFlash2 only consumes top-k (k=16) candidates; when D-cut tail softmax is disabled,
+    // the target's 1-bit screened LM head gives exact Q6_K/Q8_0 logits for the top 6,144 rows.
+    const bool use_lm_screen = model.dflash_selector_hidden != nullptr && dcut_disabled &&
+            model_other != nullptr && model_other->lm_head_sign != nullptr &&
+            cur->ne[1] <= 8 && (!loras || loras->empty()) && !model_other->w_scales.get(output) &&
+            !getenv("LLAMA_LM_HEAD_SCREEN_DISABLE");
+    if (use_lm_screen) {
+        cur = ggml_lm_head_screen(ctx0, output, cur, model_other->lm_head_sign, output->ne[1]);
+    } else {
+        cur = build_lora_mm(output, cur);
+    }
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {

@@ -1,5 +1,7 @@
-# Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, zero-VRAM n-gram spec; set QWEN4_MTP=1 to add 1.2G MTP draft)
+# Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, zero-VRAM n-gram spec;
+# opt-in drafters: QWEN4_DFLASH2=1 (411 MB Q8_0 DFlash-2, best for low-temp/greedy) or QWEN4_MTP=1 (1.29 GB MTP))
 MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
+DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 SLOTS="$HOME/.cache/qwen4-slots"
 mkdir -p "$SLOTS"
@@ -13,7 +15,16 @@ EXTRA_ARGS=(
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 )
 
-if [[ "${QWEN4_MTP:-0}" != "0" && -f "$MTP_MODEL" ]]; then
+if [[ "${QWEN4_DFLASH2:-0}" != "0" && -f "$DFLASH2_MODEL" ]]; then
+  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-0}"
+  EXTRA_ARGS+=(
+    -md "$DFLASH2_MODEL"
+    --spec-type ngram-mod,draft-dflash2
+    --spec-draft-n-max "${QWEN4_DFLASH2_N:-4}"
+    --spec-draft-p-min 0
+    -ngld 99
+  )
+elif [[ "${QWEN4_MTP:-0}" != "0" && -f "$MTP_MODEL" ]]; then
   EXTRA_ARGS+=(
     -md "$MTP_MODEL"
     --spec-type ngram-mod,draft-mtp
