@@ -1258,18 +1258,48 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     // the channels must match how load_arch_tensors sizes wqkv, not ssm_d_inner
     const int64_t conv_channels    = head_k_dim * num_k_heads * 2 + head_v_dim * num_v_heads;
 
-    ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
-            conv_kernel_size - 1, conv_channels, il);
-
     ggml_tensor * state = build_rs(inp, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_v_dim, head_v_dim, num_v_heads, n_seqs);
     cb(state, "state_predelta", il);
 
-    ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
-    cb(conv_output_proper, "conv_output_raw", il);
+    ggml_tensor * conv_output_silu = nullptr;
+    if (!cparams.rs_replay && n_seqs == 1 && n_seq_tokens == 1 &&
+            conv_kernel_size <= 8 && !getenv("LLAMA_CONV_SPLIT_DISABLE")) {
+        // Fused conv + state store + SiLU (eliminates CONCAT + CPY + SSM_CONV + SILU -> 1 kernel)
+        const int64_t state_cols = conv_kernel_size - 1;
+        const int64_t row_total  = conv_states_all->ne[0];
+        GGML_ASSERT(state_cols * conv_channels == row_total);
 
-    ggml_tensor * conv_output_silu = ggml_silu(ctx0, conv_output_proper);
-    cb(conv_output_silu, "conv_output_silu", il);
+        auto it = rs_rows.find(conv_states_all);
+        if (it == rs_rows.end()) {
+            it = rs_rows.emplace(conv_states_all, build_rs(inp, conv_states_all, row_total, n_seqs)).first;
+        }
+        ggml_tensor * past2 = ggml_reshape_2d(ctx0, it->second, state_cols, conv_channels);
+        ggml_tensor * cur2  = ggml_view_2d(ctx0, qkv_mixed, conv_channels, n_seq_tokens, qkv_mixed->nb[1], 0);
+
+        const size_t row_size = conv_states_all->nb[1];
+        ggml_tensor * cell = ggml_view_2d(ctx0, conv_states_all, state_cols * conv_channels, 1, row_size,
+                mctx_cur->get_head() * row_size);
+        conv_output_silu = ggml_ssm_conv_split_to(ctx0, past2, cur2, conv_kernel, nullptr, nullptr, cell, 1.0f);
+        conv_output_silu->op_params[4] = 1; // apply_silu
+        if (cparams.n_rs_seq > 0) {
+            const int32_t kw = (int32_t) std::min<int64_t>(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1);
+            const uint64_t nb_sto_slot = (uint64_t) mctx_cur->get_size() * row_size;
+            conv_output_silu->op_params[1] = kw;
+            memcpy((int32_t *) conv_output_silu->op_params + 2, &nb_sto_slot, sizeof(nb_sto_slot));
+        }
+        ggml_build_forward_expand(gf, conv_output_silu);
+        cb(conv_output_silu, "conv_output_silu", il);
+    } else {
+        ggml_tensor * conv_input = build_conv_state_at(inp, conv_states_all, qkv_mixed,
+                conv_kernel_size - 1, conv_channels, il);
+
+        ggml_tensor * conv_output_proper = ggml_ssm_conv(ctx0, conv_input, conv_kernel);
+        cb(conv_output_proper, "conv_output_raw", il);
+
+        conv_output_silu = ggml_silu(ctx0, conv_output_proper);
+        cb(conv_output_silu, "conv_output_silu", il);
+    }
 
     ggml_tensor * conv_qkv_mix = conv_output_silu;
 

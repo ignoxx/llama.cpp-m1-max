@@ -2089,6 +2089,8 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
         /*.has_sto     =*/ sto != nullptr,
         /*.kw          =*/ kw,
         /*.out_scale   =*/ ggml_get_op_params_f32(op, 0),
+        /*.apply_silu  =*/ ggml_get_op_params_i32(op, 4),
+        /*._pad        =*/ 0,
         /*.nb_p1       =*/ past->nb[1],
         /*.nb_x1       =*/ cur->nb[1],
         /*.nb_c1       =*/ cw->nb[1],
@@ -2113,7 +2115,10 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sto ? sto : op),   6);
     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   7);
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, op->ne[1], 1, nth, 1, 1);
+    // For small batches (n_t <= 8, decode & spec verify), 1 thread per channel handles all t in registers
+    // so past and state_out can safely alias in-place and weights/past are loaded once.
+    const uint32_t grid_y = (op->ne[1] <= 8 && cw->ne[0] <= 8) ? 1u : (uint32_t) op->ne[1];
+    ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, grid_y, 1, nth, 1, 1);
 
     return 1;
 }

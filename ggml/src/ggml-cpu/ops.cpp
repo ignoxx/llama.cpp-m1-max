@@ -10148,6 +10148,7 @@ void ggml_compute_forward_ssm_conv_split(
     const int64_t n_t     = dst->ne[1];
     const int64_t per_h   = taps ? d_inner/taps->ne[1] : 1;
     const float out_scale = ggml_get_op_params_f32(dst, 0);
+    const bool apply_silu = ggml_get_op_params_i32(dst, 4) != 0;
 
     for (int64_t c = params->ith; c < d_inner; c += params->nth) {
         const float * p = (const float *) ((const char *) past->data + c*past->nb[1]);
@@ -10163,6 +10164,9 @@ void ggml_compute_forward_ssm_conv_split(
             sumf *= out_scale;
             if (res) {
                 sumf += ((const float *) ((const char *) res->data + t*res->nb[1]))[c];
+            }
+            if (apply_silu) {
+                sumf = sumf / (1.0f + expf(-sumf));
             }
             ((float *) ((char *) dst->data + t*dst->nb[1]))[c] = sumf;
         }

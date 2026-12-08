@@ -1766,6 +1766,48 @@ kernel void kernel_ssm_conv_split_f32(
     const int n = args.n;
     device const float * p  = (device const float *) (past + c*args.nb_p1);
     device const float * w  = (device const float *) (cw   + c*args.nb_c1);
+
+    if (args.n_t <= 8 && n <= 8) {
+        // Load past[0..n-2] and w[0..n-1] once into registers (race-free even when past aliases sto)
+        float hist[15];
+        float wreg[8];
+        for (int k = 0; k < n - 1; ++k) {
+            hist[k] = p[k];
+        }
+        for (int k = 0; k < n; ++k) {
+            wreg[k] = w[k];
+        }
+        for (int ti = 0; ti < args.n_t; ++ti) {
+            hist[(n - 1) + ti] = ((device const float *) (cur + ti*args.nb_x1))[c];
+        }
+        for (int ti = 0; ti < args.n_t; ++ti) {
+            device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + ti*args.nb_t2);
+            float sumf = 0.0f;
+            for (int k = 0; k < n; ++k) {
+                sumf += hist[ti + k] * (args.has_taps ? wreg[k] + tp[k] : wreg[k]);
+            }
+            sumf *= args.out_scale;
+            if (args.has_res) {
+                sumf += ((device const float *) (res + ti*args.nb_r1))[c];
+            }
+            if (args.apply_silu) {
+                sumf = sumf / (1.0f + exp(-sumf));
+            }
+            ((device float *) (dst + ti*args.nb1))[c] = sumf;
+
+            if (args.has_sto) {
+                const int s = (args.n_t - 1) - ti;
+                if (s < args.kw) {
+                    device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*(n - 1);
+                    for (int k = 0; k < n - 1; ++k) {
+                        st[k] = hist[(ti + 1) + k];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + t*args.nb_t2);
 
     float sumf = 0.0f;
@@ -1777,6 +1819,9 @@ kernel void kernel_ssm_conv_split_f32(
     sumf *= args.out_scale;
     if (args.has_res) {
         sumf += ((device const float *) (res + t*args.nb_r1))[c];
+    }
+    if (args.apply_silu) {
+        sumf = sumf / (1.0f + exp(-sumf));
     }
     ((device float *) (dst + t*args.nb1))[c] = sumf;
 
