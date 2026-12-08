@@ -14,11 +14,11 @@ EXTRA_ARGS=(
 )
 
 if [[ -f "$DFLASH2_MODEL" ]]; then
-  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-0}"
+  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-1}"
   EXTRA_ARGS+=(
     -md "$DFLASH2_MODEL"
     --spec-type ngram-mod,draft-dflash2
-    --spec-draft-n-max "${QWEN4_DFLASH2_N:-4}"
+    --spec-draft-n-max "${QWEN4_DFLASH2_N:-5}"
     --spec-draft-p-min 0
     -ngld 99
   )

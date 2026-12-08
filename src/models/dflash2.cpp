@@ -141,9 +141,8 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t pos_off          = skip_anchor ? 1 : 0;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
-    const char * env_dcut    = getenv("LLAMA_DFLASH2_DCUT");
-    const bool dcut_disabled = env_dcut && atoi(env_dcut) == 0;
-    const bool    emit_tail  = !dcut_disabled && n_embd >= row_used + 1 + top_k;
+    const bool want_tail_softmax = getenv("LLAMA_DFLASH2_TAIL_SOFTMAX") && atoi(getenv("LLAMA_DFLASH2_TAIL_SOFTMAX")) != 0;
+    const bool    emit_tail  = want_tail_softmax && n_embd >= row_used + 1 + top_k;
     const int64_t row_total  = emit_tail ? row_used + 1 + top_k : row_used;
 
     ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);

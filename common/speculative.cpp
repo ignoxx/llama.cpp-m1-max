@@ -1925,7 +1925,7 @@ struct common_speculative_impl_inkling2_dspark final : public common_speculative
 // Maximizes expected tokens/sec: r* = argmax_r U(r) / (t_draft + t_verify(r))
 // where U(r) = 1 + sum_{k=1}^{r-1} prod_{j=1}^k c_j^gamma, 100% lossless (exact parity).
 struct dflash2_dcut_state {
-    static constexpr double default_ratios[8] = { 0.30, 0.44, 0.56, 0.67, 0.77, 0.86, 0.94, 1.00 };
+    static constexpr double default_ratios[8] = { 0.38, 0.48, 0.56, 0.68, 0.77, 0.86, 0.93, 1.00 };
     bool   initialized    = false;
     double draft_ms       = 5.0;
     double verify_ms[16];
@@ -2048,7 +2048,7 @@ struct dflash2_dcut_state {
             const double step_speedup = (1.0 + (double) acc) * verify_ms[0] / std::max(1.0, draft_ms_obs + verify_ms_obs);
             ema_speedup = n_obs == 0 ? step_speedup : (0.75 * ema_speedup + 0.25 * step_speedup);
             ++n_obs;
-            if (verify_r == 1 || (n_obs >= 3 && ema_speedup < 0.96 && acc == 0)) {
+            if (n_obs >= 3 && ema_speedup < 0.96 && acc == 0) {
                 skip_backoff = std::min(16, skip_backoff == 0 ? 2 : skip_backoff * 2);
                 skip_remaining = skip_backoff;
             } else if (step_speedup >= 1.05 || acc >= 2) {
@@ -2284,8 +2284,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] /= sum;
                     }
                     if (dcut_enabled) {
-                        if (has_tail) {
-                            const int32_t tail_off = top_k + top_k * top_k;
+                        const int32_t tail_off = top_k + top_k * top_k;
+                        if (has_tail && row[tail_off] > 0.0f) {
                             const double  p_sum    = std::clamp((double) row[tail_off], 1e-7, 1.0);
                             const float * unary    = row + tail_off + 1;
                             float u_max = unary[0];
