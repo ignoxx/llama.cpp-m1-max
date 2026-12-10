@@ -4,7 +4,7 @@ MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
 MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
-SLOTS="$HOME/.cache/qwen4-slots"
+SLOTS="${QWEN4_SLOTS:-$HOME/.cache/qwen4-slots}"
 mkdir -p "$SLOTS"
 
 EXTRA_ARGS=(
