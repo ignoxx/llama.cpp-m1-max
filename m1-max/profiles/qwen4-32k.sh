@@ -1,5 +1,6 @@
 # Qwen4-35B-A3B Q4_K_M (32K, q8_0 KV, 411 MB Q8_0 DFlash-2 + n-gram spec, greedy default for extraction/scraping)
 MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
+MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 SLOTS="$HOME/.cache/qwen4-32k-slots"
 mkdir -p "$SLOTS"
@@ -12,6 +13,10 @@ EXTRA_ARGS=(
   --slot-save-path "$SLOTS"
   --temp 0.0
 )
+
+if [[ "${QWEN4_VISION:-1}" != "0" && -f "$MMPROJ" ]]; then
+  EXTRA_ARGS+=(--mmproj "$MMPROJ")
+fi
 
 if [[ -f "$DFLASH2_MODEL" ]]; then
   export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-1}"

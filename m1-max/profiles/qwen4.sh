@@ -1,6 +1,7 @@
 # Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, zero-VRAM n-gram spec;
 # opt-in drafters: QWEN4_DFLASH2=1 (411 MB Q8_0 DFlash-2, best for low-temp/greedy) or QWEN4_MTP=1 (1.29 GB MTP))
 MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/Qwen4-35B-A3B-Q4_K_M.gguf"
+MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 SLOTS="$HOME/.cache/qwen4-slots"
@@ -14,6 +15,10 @@ EXTRA_ARGS=(
   --slot-save-path "$SLOTS"
   --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
 )
+
+if [[ "${QWEN4_VISION:-1}" != "0" && -f "$MMPROJ" ]]; then
+  EXTRA_ARGS+=(--mmproj "$MMPROJ")
+fi
 
 if [[ "${QWEN4_DFLASH2:-0}" != "0" && -f "$DFLASH2_MODEL" ]]; then
   export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-1}"
