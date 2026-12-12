@@ -1570,10 +1570,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_situ(g
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu(ggml_metal_library_t lib, const ggml_tensor * op) {
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q4_K);
+    const ggml_type t = op->src[0]->type;
+    GGML_ASSERT(t == GGML_TYPE_Q4_K || t == GGML_TYPE_IQ4_XS);
 
-    const int nsg = N_SG_Q4_K;
-    const char * base = "kernel_mul_mv_id_swiglu_q4_K_f32";
+    const bool is_iq4_xs = (t == GGML_TYPE_IQ4_XS);
+    const int nsg = is_iq4_xs ? N_SG_IQ4_XS : N_SG_Q4_K;
+    const int nr0 = is_iq4_xs ? N_R0_IQ4_XS : N_R0_Q4_K;
+    const char * base = is_iq4_xs ? "kernel_mul_mv_id_swiglu_iq4_xs_f32" : "kernel_mul_mv_id_swiglu_q4_K_f32";
     char name[256];
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
@@ -1592,7 +1595,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = N_R0_Q4_K;
+    res.nr0  = nr0;
     res.nr1  = 1;
     res.nsg  = nsg;
     res.smem = 0;

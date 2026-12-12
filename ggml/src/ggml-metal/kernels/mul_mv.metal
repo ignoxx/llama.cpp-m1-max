@@ -5602,6 +5602,133 @@ kernel void kernel_mul_mv_iq4_xs_f32(
     kernel_mul_mv_iq4_xs_f32_impl<N_R0_IQ4_XS, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
+[[host_name("kernel_mul_mv_id_swiglu_iq4_xs_f32")]]
+kernel void kernel_mul_mv_id_swiglu_iq4_xs_f32(
+        constant ggml_metal_kargs_mul_mv_id & args,
+        device const char * src0_gate,
+        device const char * src0_up,
+        device const char * src1,
+        device       char * dst,
+        device const char * ids,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    const short NSG = FC_mul_mv_nsg;
+    constexpr int nr0 = N_R0_IQ4_XS;
+
+    // Load the 16-entry non-linear LUT before any early return so every thread reaches the barrier.
+    threadgroup float shmem_f32[16];
+    if (sgitg == 0 && tiisg < 16) {
+        shmem_f32[tiisg] = kvalues_iq4nl_f[tiisg];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int r0  = tgpig.x;
+    const int ii1 = tgpig.y;
+    const int ii2 = tgpig.z;
+
+    const int first_row = (r0 * NSG + sgitg) * nr0;
+    if (first_row >= args.ne01) {
+        return;
+    }
+
+    const int i02 = *(device const int32_t *) (ids + ii1*sizeof(int32_t) + ii2*args.nbi1);
+    if (i02 < 0 || i02 >= args.ne02) {
+        return;
+    }
+
+    const int i11 = ii1 % args.ne11;
+    const int i12 = ii2;
+
+    const uint64_t offset0 = (uint64_t) first_row*args.nb01 + (uint64_t) i02*args.nb02;
+    const uint64_t offset1 = (uint64_t) i11*args.nb11 + (uint64_t) i12*args.nb12;
+
+    device const block_iq4_xs * xg = (device const block_iq4_xs *) (src0_gate + offset0);
+    device const block_iq4_xs * xu = (device const block_iq4_xs *) (src0_up   + offset0);
+    device const float        * y  = (device const float        *) (src1      + offset1);
+
+    const int nb   = args.ne00/QK_K;
+    const int ns01 = args.nb01/args.nb00;
+
+    const short ix = tiisg/16;  // 0 or 1
+    const short it = tiisg%16;  // 0...15
+    const short ib = it/2;
+    const short il = it%2;
+
+    float4 yl[4];
+    float sumg[nr0] = {0.f};
+    float sumu[nr0] = {0.f};
+
+    device const float * yb = y + ix * QK_K + ib * 32 + il * 8;
+
+    uint32_t aux32[2];
+    thread const uint8_t * q8 = (thread const uint8_t *) aux32;
+
+    for (int ibl = ix; ibl < nb && ibl < ns01; ibl += 2) {
+        device const float4 * y4 = (device const float4 *) yb;
+        yl[0] = y4[0];
+        yl[1] = y4[4];
+        yl[2] = y4[1];
+        yl[3] = y4[5];
+
+        // gate rows
+        for (short row = 0; row < nr0; ++row) {
+            device const block_iq4_xs & xb = xg[row*ns01 + ibl];
+            device const uint32_t * q4 = (device const uint32_t *) (xb.qs + 16*ib + 8*il);
+
+            float4 acc1 = {0.f}, acc2 = {0.f};
+
+            aux32[0] = (q4[0]     ) & 0x0f0f0f0f;
+            aux32[1] = (q4[0] >> 4) & 0x0f0f0f0f;
+            acc1 += yl[0] * float4(shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]);
+            acc2 += yl[1] * float4(shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]);
+
+            aux32[0] = (q4[1]     ) & 0x0f0f0f0f;
+            aux32[1] = (q4[1] >> 4) & 0x0f0f0f0f;
+            acc1 += yl[2] * float4(shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]);
+            acc2 += yl[3] * float4(shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]);
+
+            acc1 += acc2;
+            const int ls = (((xb.scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((xb.scales_h >> 2*ib) & 3) << 4)) - 32;
+            sumg[row] += (float) xb.d * ls * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
+        }
+
+        // up rows
+        for (short row = 0; row < nr0; ++row) {
+            device const block_iq4_xs & xb = xu[row*ns01 + ibl];
+            device const uint32_t * q4 = (device const uint32_t *) (xb.qs + 16*ib + 8*il);
+
+            float4 acc1 = {0.f}, acc2 = {0.f};
+
+            aux32[0] = (q4[0]     ) & 0x0f0f0f0f;
+            aux32[1] = (q4[0] >> 4) & 0x0f0f0f0f;
+            acc1 += yl[0] * float4(shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]);
+            acc2 += yl[1] * float4(shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]);
+
+            aux32[0] = (q4[1]     ) & 0x0f0f0f0f;
+            aux32[1] = (q4[1] >> 4) & 0x0f0f0f0f;
+            acc1 += yl[2] * float4(shmem_f32[q8[0]], shmem_f32[q8[1]], shmem_f32[q8[2]], shmem_f32[q8[3]]);
+            acc2 += yl[3] * float4(shmem_f32[q8[4]], shmem_f32[q8[5]], shmem_f32[q8[6]], shmem_f32[q8[7]]);
+
+            acc1 += acc2;
+            const int ls = (((xb.scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((xb.scales_h >> 2*ib) & 3) << 4)) - 32;
+            sumu[row] += (float) xb.d * ls * (acc1[0] + acc1[1] + acc1[2] + acc1[3]);
+        }
+
+        yb += 2 * QK_K;
+    }
+
+    device float * dst_f32 = (device float *) (dst + (uint64_t) ii1*args.nb1 + (uint64_t) ii2*(args.ne1*args.nb1));
+
+    for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
+        const float g = simd_sum(sumg[row]);
+        const float u = simd_sum(sumu[row]);
+        if (tiisg == 0) {
+            dst_f32[first_row + row] = (g / (1.0f + exp(-g))) * u;
+        }
+    }
+}
+
 // decode the E2M1 value in the low nibble of n, scaled by 2^-14, without a lookup table: the 3 magnitude bits
 // land in the fp16 exponent/mantissa (e=0 gives the 0.5 subnormal). same decode as MLX's fp4_e2m1
 static inline half e2m1_dq1(uint32_t n) {

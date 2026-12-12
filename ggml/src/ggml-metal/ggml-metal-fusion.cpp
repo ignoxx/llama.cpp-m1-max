@@ -1255,7 +1255,7 @@ static bool ggml_metal_fusion_check_mul_mat_id_reduce(
     return true;
 }
 
-// MUL_MAT_ID (Q4_K) + MUL_MAT_ID (Q4_K) + GLU (SWIGLU): fuses separate gate_exps + up_exps + SwiGLU into one kernel
+// MUL_MAT_ID (Q4_K / IQ4_XS) + MUL_MAT_ID + GLU (SWIGLU): fuses separate gate_exps + up_exps + SwiGLU into one kernel
 static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1295,7 +1295,7 @@ static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
         return false;
     }
 
-    if (w0->type != GGML_TYPE_Q4_K || w1->type != GGML_TYPE_Q4_K ||
+    if (w0->type != w1->type || (w0->type != GGML_TYPE_Q4_K && w0->type != GGML_TYPE_IQ4_XS) ||
         src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         mm0->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
         return false;
