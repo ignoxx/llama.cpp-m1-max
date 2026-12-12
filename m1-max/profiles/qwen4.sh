@@ -1,6 +1,6 @@
-# Swift-Qwen4-35B-A3B Q4_K_M (128K, q8_0 KV, vision, zero-VRAM n-gram spec;
+# Swift-Qwen4-35B-A3B IQ4_XS (128K, q8_0 KV, vision, zero-VRAM n-gram spec;
 # opt-in drafters: QWEN4_DFLASH2=1 (411 MB Q8_0 DFlash-2, best for low-temp/greedy) or QWEN4_MTP=1 (1.29 GB MTP))
-MODEL="${QWEN4_MODEL:-$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-Q4_K_M-00001-of-00002.gguf}"
+MODEL="${QWEN4_MODEL:-$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf}"
 MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
