@@ -1,5 +1,5 @@
-# Swift-Qwen4-35B-A3B IQ4_XS (128K, q8_0 KV, vision, zero-VRAM n-gram spec;
-# opt-in drafters: QWEN4_DFLASH2=1 (411 MB Q8_0 DFlash-2, best for low-temp/greedy) or QWEN4_MTP=1 (1.29 GB MTP))
+# Swift-Qwen4-35B-A3B IQ4_XS (128K, q8_0 KV, vision, 411 MB Q8_0 DFlash-2 + n-gram spec;
+# disable drafter with QWEN4_DFLASH2=0, or disable vision with QWEN4_VISION=0)
 MODEL="${QWEN4_MODEL:-$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf}"
 MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
@@ -20,7 +20,7 @@ if [[ "${QWEN4_VISION:-1}" != "0" && -f "$MMPROJ" ]]; then
   EXTRA_ARGS+=(--mmproj "$MMPROJ")
 fi
 
-if [[ "${QWEN4_DFLASH2:-0}" != "0" && -f "$DFLASH2_MODEL" ]]; then
+if [[ "${QWEN4_DFLASH2:-1}" != "0" && -f "$DFLASH2_MODEL" ]]; then
   export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-1}"
   EXTRA_ARGS+=(
     -md "$DFLASH2_MODEL"
