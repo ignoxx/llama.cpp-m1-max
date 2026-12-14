@@ -928,6 +928,40 @@ int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
         }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SILU_MM_HC_PRE) {
+            ctx->count_fusions(fusion);
+            ggml_tensor * mm     = ctx->node(idx + 1);
+            ggml_tensor * hc_pre = ctx->node(idx + 2);
+            ggml_tensor * w      = mm->src[0];
+            ggml_tensor * lo     = op->src[0];
+            ggml_tensor * xn     = hc_pre->src[0];
+
+            auto pipeline = ggml_metal_library_get_pipeline_silu_mm_hc_pre_q6_K(ctx->lib);
+            const int nr0 = pipeline.nr0;
+            const int nsg = pipeline.nsg;
+
+            ggml_metal_kargs_silu_mm_hc_pre args = {
+                /*.n_embd   =*/ (int32_t) xn->ne[0],
+                /*.n_tokens =*/ (int32_t) lo->ne[1],
+                /*.nb01     =*/ w->nb[1],
+                /*.nb_lo1   =*/ lo->nb[1],
+                /*.nb_x1    =*/ xn->nb[1],
+                /*.nb_x2    =*/ xn->nb[2],
+                /*.nb_d1    =*/ hc_pre->nb[1],
+                /*.scale    =*/ ggml_get_op_params_f32(hc_pre, 0),
+            };
+
+            ggml_metal_encoder_t enc = ctx->enc;
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),      1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(lo),     2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xn),     3);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(hc_pre), 4);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, (args.n_embd + nr0*nsg - 1)/(nr0*nsg), args.n_tokens, 1, 32, nsg, 1);
+            return 3;
+        }
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_SILU_MUL_MAT) {
             ctx->count_fusions(fusion);
             ggml_tensor * mm = ctx->node(idx + 1);

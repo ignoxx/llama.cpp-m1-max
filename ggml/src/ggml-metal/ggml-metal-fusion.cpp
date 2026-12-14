@@ -1115,6 +1115,79 @@ static const std::vector<ggml_op> ops_moe_down_conv          = { GGML_OP_MUL_MAT
 static const std::vector<ggml_op> ops_mul_mat_id_swiglu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_sigmoid_scale_hc_post  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 static const std::vector<ggml_op> ops_silu_mul_mat           = { GGML_OP_UNARY, GGML_OP_MUL_MAT };
+static const std::vector<ggml_op> ops_silu_mm_hc_pre         = { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
+
+// UNARY (SILU) + MUL_MAT (Q6_K, K=256) + RESHAPE + DSV4_HC_PRE (gated, hc=4)
+// Fuses silu(lo) -> w_up @ lo -> sigmoid(gate) * xn -> stream mean into one kernel.
+static bool ggml_metal_fusion_check_silu_mm_hc_pre(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+    GGML_UNUSED(mode);
+
+    static const bool disabled = getenv("GGML_METAL_SILU_HC_PRE_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const ggml_tensor * silu   = nodes[0];
+    const ggml_tensor * mm     = nodes[1];
+    const ggml_tensor * hc_pre = nodes[2];
+
+    if (silu->op != GGML_OP_UNARY || mm->op != GGML_OP_MUL_MAT || hc_pre->op != GGML_OP_DSV4_HC_PRE) {
+        return false;
+    }
+
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    if (mm->src[1] != silu) {
+        return false;
+    }
+
+    const ggml_tensor * gate_3d = hc_pre->src[1];
+    if (!gate_3d || gate_3d->op != GGML_OP_RESHAPE || gate_3d->src[0] != mm) {
+        return false;
+    }
+
+    // must be gated DSV4_HC_PRE (op_params[1] != 0)
+    if (ggml_get_op_params_i32(hc_pre, 1) == 0) {
+        return false;
+    }
+
+    const ggml_tensor * w  = mm->src[0];
+    const ggml_tensor * lo = silu->src[0];
+    const ggml_tensor * xn = hc_pre->src[0];
+
+    if (!w || !lo || !xn ||
+        w->type != GGML_TYPE_Q6_K || lo->type != GGML_TYPE_F32 ||
+        xn->type != GGML_TYPE_F32 || hc_pre->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    // Qwen4 hc_up: K=256 (1 Q6_K block per row), hc=4 streams, decode / verify (nt <= 8)
+    if (w->ne[0] != 256 || w->ne[2] != 1 || w->ne[3] != 1 ||
+        lo->ne[0] != 256 || lo->ne[1] > 8 || lo->ne[2] != 1 || lo->ne[3] != 1 ||
+        xn->ne[1] != 4 || xn->ne[0] * 4 != w->ne[1] || xn->ne[2] != lo->ne[1] || xn->ne[3] != 1 ||
+        hc_pre->ne[0] != xn->ne[0] || hc_pre->ne[1] != lo->ne[1]) {
+        return false;
+    }
+
+    if (ggml_is_transposed(w) ||
+        lo->nb[0] != sizeof(float) || xn->nb[0] != sizeof(float) || hc_pre->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    return true;
+}
 
 // UNARY (SILU) + MUL_MAT (BF16, ne00 % 128 == 0, decode): fuses silu(x) into BF16 mat-vec
 static bool ggml_metal_fusion_check_silu_mul_mat(
@@ -1438,6 +1511,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_8,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_6,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_4,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
+    { GGML_METAL_FUSION_SILU_MM_HC_PRE,        ops_silu_mm_hc_pre,        {}, true,  ggml_metal_fusion_check_silu_mm_hc_pre },
     { GGML_METAL_FUSION_SILU_MUL_MAT,          ops_silu_mul_mat,          {}, true,  ggml_metal_fusion_check_silu_mul_mat },
 };
 

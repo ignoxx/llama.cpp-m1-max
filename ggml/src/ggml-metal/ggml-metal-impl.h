@@ -1632,6 +1632,17 @@ typedef struct {
 typedef struct {
     int32_t  n_embd;
     int32_t  n_tokens;
+    uint64_t nb01;
+    uint64_t nb_lo1;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_d1;
+    float    scale;
+} ggml_metal_kargs_silu_mm_hc_pre;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
     uint64_t nb_x0;
     uint64_t nb_x1;
     uint64_t nb_r0;
