@@ -1,0 +1,74 @@
+# M1 Max Optimization Log
+
+Dense history of shipped wins and tested dead ends on **Apple M1 Max (24-core, 32 GB, 400 GB/s, 26.8 GiB Metal cap)**.
+**Dead ends are NOT set in stone** - each row lists the baseline and **Revisit when** trigger so agents skip blind retries but re-evaluate when assumptions change.
+
+## Current Baseline (`7908eb533`)
+
+Model: `Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf` (`29.83 GiB`, baked Heretic LoRA), flags: `-fa 1 -ctk q8_0 -ctv q8_0 -b 2048 -ub 512`, port `8085` off.
+
+| Metric | Start (runtime LoRA) | Post LoRA bake | **Now (`7908eb533`)** |
+| :--- | ---: | ---: | ---: |
+| `pp512` | `321 tok/s` | `464 tok/s` | **`639-656 tok/s`** |
+| `pp1024` | - | - | **`638.2 tok/s`** |
+| `pp2048` | - | `505-518 tok/s` | **`589-619 tok/s`** |
+| `pp4096` | - | - | **`548.9 tok/s`** |
+| `tg64` | `39.0 tok/s` | `43.4 tok/s` | **`46.86 tok/s`** |
+| 8-chunk PPL (`README.md`) | `2.4400` | `2.4316` | **`2.4325 +/- 0.11104`** (lossless) |
+
+**`pp512` time budget (~780 ms):** `MUL_MAT` `366 ms` (`46%`, `4.8-5.9 TFLOPs` = ~92-100% sustained MMA peak; `attn_qkv_gate` Q5_K `162 ms`, `hc_*` `95 ms`, `ssm_out` `44 ms`, `attn_q/o` `43 ms`, `shexp` `22 ms`) | `MUL_MAT_ID` `310 ms` (`39%`, `17.1 GB` reads) | `GDN R=4` `42.5 ms` (`5.4%`, `1416 us/L`) | `FA` `11 ms` (`1.4%`; `56 ms` at `n_kv=2048`, `109 ms` at `n_kv=4096`) | working-set eviction tax `~20-30 ms` on layers `0-9` (`29.83 > 26.8 GiB`).
+
+---
+
+## Shipped Wins
+
+| Commit | Area | Change | Measured win | Kill switch / notes |
+| :--- | :--- | :--- | :--- | :--- |
+| `7908eb533` | MoE prefill | Indirect dispatch for `kernel_mul_mm_id` (skip ~244k empty TG launches/`pp512`) | `+1.4 tok/s` `pp512` | `GGML_METAL_MMID_IND_DISABLE=1` |
+| `6ffabbc3b` | Qwen4 PLE | Dilated `SSM_CONV_SPLIT` (`dil=3`) replacing `IM2COL+CONCAT+MUL_MAT+CONT+SILU` | `-6 ms/pp512` (`->654.8`), `tg64 ->46.86` | `LLAMA_PLE_CONV_SPLIT_DISABLE=1`; cast F16 conv weights to F32 |
+| `6b910f9aa` | Qwen4 attn | Skip `ggml_cont_2d` on attn gate; `UNARY_SIGMOID_MUL` fuses strided 3D view | `-5 ms/pp512` (`->649`) | Lossless |
+| `f946c7fdf` | Qwen4 SSM | Prefill `SSM_CONV_SPLIT` + `float4` `n=4` kernel + barrier-separated state store | `525->94.6 us/L` (`-13 ms`, `pp512->646`) | `LLAMA_CONV_SPLIT_DISABLE=1`, `GGML_SSM_N4_DISABLE=1`; must accumulate left-to-right `fma` for exact PPL |
+| `9dc2da212` | Flash Attn | Dense MMA FA in prefill when `ne11 <= 4 * n_kv_max` | FA `4.67->1.15 ms/L` (`pp512->635`), `26.4->5.6 ms/L` (`pp2048->590-603`) | `GGML_FA_SPARSE_FORCE=1` |
+| `bf2397dab` | MoE prefill | Cache `mul_mm_id` `map0` across `gate/up` + indirect-skip `mul_mm_id_zero` | `pp512 ->601.8` | `GGML_METAL_MMID_CACHE_DISABLE=1` |
+| `6a94c52a2` | Qwen4 GDN | `R=4` register-resident `kernel_gated_delta_net_f32_4_r4` | `2544->1415 us/L` (`-35 ms`, `pp512->597`) | `GGML_METAL_GDN_R4_DISABLE=1` |
+| `609808a89` | LoRA bake | Keep base quant types when baking Heretic LoRA into GGUF | `pp512 321->464`, `tg64 39.0->43.4`, PPL `2.4400->2.4316` | Eliminates runtime LoRA adapter overhead |
+| `48169f411` | Qwen4 HC | Fuse `DSV4_HC_POST + RMS_NORM + MUL` dual-output kernel | `tg64 45.2->46.0` | `GGML_METAL_HC_POST_NORM_DISABLE=1` |
+| `312ab63b5` | Decode | Vectorize `Q5_K` matvec + fuse `SILU + Q6_K + DSV4_HC_PRE` | Decode win, exact PPL | - |
+| `0f51db4eb` | MoE decode | Fuse `IQ4_XS` `gate_exps + up_exps + SwiGLU` decode kernel | Decode win, exact PPL | - |
+| `5fbae13b7` | Qwen4 SSM | Decode `ssm_conv_split` fusing DeltaNet conv + state store + SiLU | `tg64 48.22` (base Qwen4), exact PPL | - |
+| `14cd1a835` / `4192b608c` | DFlash-2 | Calibrate D-cut, skip anchor row, reuse screened LM head | `+20-29%` draft, `64-69 tok/s` greedy | Opt-in in profiles |
+| `bc277577a` | Qwen4 decode | Vectorize `Q4_K` dequant, tune BF16 MMA/MTP, native MTP+ngram spec | `51.75 tg64`, `116 tok/s` edit | `QWEN4_MTP=1` |
+| `31abd95c5` / `ae5c78ff7` | Qwen4 decode | Vectorize `Q6_K` `mul_mv`, fuse `Q4_K`/`Q6_K` MoE+SwiGLU/reduce, `Q6_K` `LM_HEAD_SCREEN`, F16 router, stacked `shexp` | `-920 dispatches/tok`, `-3.74 ms/tok` | Exact PPL |
+| `1872ffeb3` / `7594f4187` | Inkling2 MoE | GPU-compacted indirect MoE verify (`Q8_0`/`IQ4_NL`), cache `ind_buf` across `gate_up+down` | `-48 barriers`, faster verify | Default on |
+| `115b307eb` | Tooling | `GGML_METAL_PROFILE_SKIP=M` | Profiles decode graphs after `M` prefill graphs | Env flag |
+
+---
+
+## Dead Ends / Reverted (Not Set In Stone)
+
+| Area | Idea | Result vs baseline | Why it lost (M1 Max HW) | Revisit when |
+| :--- | :--- | :--- | :--- | :--- |
+| Batching | `-ub 256 / 1024 / 2048` | `pp2048`: `429` (`256`), `438` (`1024`), `372` (`2048`) vs `466` (`512`) | `ub=512` hits sweet spot between MoE expert tile fill and L2/working-set pressure | Model fits `<26.8 GiB` or different MoE `n_expert` |
+| MoE prefill | Fused `kernel_mul_mm_id_swiglu_iq4_xs_f32` (16 accums, `16 KB` shmem) | `443` vs `522 tok/s` | Doubled accumulators + `16 KB` shmem halved GPU occupancy | Sequential 2-pass `gate+up` reusing `sb` without doubling accums |
+| MoE prefill | `kernel_mul_mm_id_128x16` (`NR1=16`) | `605` vs `634 tok/s` | Splitting 17-32 token experts into 2 tiles caused ~43% extra weight reads/dequants | Smaller `ub` or much sparser expert routing (`<12` tok/expert) |
+| MoE prefill | `simd_shuffle` LUT for `IQ4_XS` in `mul_mm_id` | `544` vs `635 tok/s` (`4090` vs `2650 us/L`) | 64 B `kvalues_iq4nl_f` already hits L0 constant cache; shuffle adds ALU/sync | Wider/larger LUTs that miss L0 constant cache |
+| MoE prefill | In-kernel `if (has_hi)` 4-SG branch in `mul_mm_id` | `586` vs `597 tok/s` (`3239` vs `2617 us/L`) | Branch divergence / register pressure inside hot loop | Replaced by indirect dispatch (`7908eb533`) |
+| MoE prefill | 2-pass 16-row `6144 B` epilogue in `mul_mm_id` | `633.3` vs `633.0` (neutral) | Already register-bound at 4 TGs/core; shmem reduction didn't lift occupancy | Kernel register count drops below 4-TG threshold |
+| GEMM (`mul_mm` / `mul_mm_id`) | Double-buffered `sa`/`sb` (`12 KB` shmem, 1 barrier/K-step) | `579` vs `634 tok/s` | Cut occupancy `5 -> 2` TGs/core (`32 KB` TG mem/core) | Hardware with `>=64 KB` TG mem/core |
+| GEMM | Vectorized `vec<S0,4>` `sa` stores + `simdgroup_load(..., transpose=true)` | `595` vs `635 tok/s` | Apple GPU transposed `simdgroup_load` adds overhead inside inner `ik` loop | Newer Apple GPU arch / Metal compiler improves transposed load |
+| Dequant | Simple `uchar4`/`uint2` rewrite of `dequantize_iq4_xs` & `dequantize_q5_K` | `508` vs `522 tok/s` (neutral/slightly slower) | Existing scalar loads already coalesce; extra bit-packing ALU | Different quant layout or compiler |
+| Dequant | FP16 vectorized `dequantize_q5_K` | `619` vs `634 tok/s` (`5476` vs `5377 us/L`), PPL `2.4252` | Half-precision ALU + conversion overhead + slight accuracy drift | Native FP16 scale format |
+| Flash Attn | Naive `dk256_dv256_steel` (`NSG=4`, Q+O in regs) | `493` vs `509 tok/s` | `mq[32]+mo[32]` (~100 regs) spilled to thread-local memory | **Split-DV (`128+128`)** register-resident steel FA (halves `mo` regs) |
+| Flash Attn | `dk256_dv256_q16` / `NSG=8` on `fa_common.metal` | `pp512 632.7-633.1` vs `634.9`; `pp2048 572.6-584.0` vs `589.6` | `Q8+NSG4` (`16 KB`, 2 TGs/core) beats `Q16` (`32 KB`, 1 TG/core) & `NSG8` | Smaller `DK/DV` heads (`<=128`) |
+| GDN | `GDN R=8` (8 rows/simdgroup) | `1541` vs `1417 us/L` | Register pressure / spill vs `R=4` | Smaller state dim or higher reg budget |
+| GDN | Pipelined `float4` `simd_sum` in `GDN R=4` | `1398` vs `1416 us/L`, PPL `2.4325->2.4414` | Negligible gain (`-0.5 ms` total) with FP accumulation drift | Not worth PPL drift |
+| GDN | Chunkwise Parallel WY GDN (`C=16` F32, `C=16` F16, 2-pass `C=32` F16) | `2779 / 2011 / 2176 us/L` vs `1416 us/L` (`R=4`), lossless PPL `2.4288-2.4354` | `col_inv` stack spill + TG memory/barrier overhead beats MMA savings at `d=128` | Larger state dim (`d>=256`) or longer chunks with register-only `col_inv` |
+
+---
+
+## High-ROI Open Targets
+
+1. **Trim GGUF `<26.8 GiB` (lossy, PPL-gated):** Eliminates `~20-30 ms` layer `0-9` eviction tax (`+20-30 tok/s` `pp512`, `+10-15%` `tg64`) by re-quantizing `Q5_K` `attn_qkv_gate` / `Q8_0` `hc_*`/shexp or `down_exps`.
+2. **Split-DV (`128+128`) register-resident `DK=256` steel FA (lossless):** Targets `56 ms` (`pp2048`) / `109 ms` (`pp4096`) FA bottleneck (`2.88` vs `5.2 TFLOPs` peak).
+3. **Cache `map0` for `down_exps` + sequential 2-pass `gate/up` (lossless):** Kills 40 `map0` passes + 40 GPU barriers (`~5-15 ms/pp512`).
+4. **MTP / DFlash-2 decode acceleration (lossless):** Only path past the `400 GB/s` 1-token decode wall (`47 -> 70-90+ tok/s`).
