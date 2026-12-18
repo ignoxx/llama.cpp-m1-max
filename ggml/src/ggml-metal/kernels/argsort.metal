@@ -428,6 +428,268 @@ kernel void kernel_top_k_f32_i32(
     }
 }
 
+// 2-stage parallel top-k for large ncols (>=8192) and small top_k (<=32):
+// Stage 1: 32 TGs per row scan disjoint chunks in 1 pass, compute exact k-th thread-max lower bound,
+// filter candidates >= thresh into shmem, and emit top-k (val, idx) pairs per partition.
+kernel void kernel_top_k_par_stage1_f32_i32(
+        constant ggml_metal_kargs_top_k & args,
+        device const char * src0,
+        device       char * tmp,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N_PARTS = 32;
+    constexpr uint NTH     = 256;
+    constexpr uint CAP     = 512;
+
+    const uint part  = tgpig.x;
+    const uint i01   = tgpig.y;
+    const uint i023  = tgpig.z;
+    const uint i02   = i023 % args.ne02;
+    const uint i03   = i023 / args.ne02;
+    const uint row   = i01 + args.ne01 * i023;
+    const uint ncols = args.ne00;
+    const uint top_k = args.top_k;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+
+    const uint chunk  = (ncols + N_PARTS - 1) / N_PARTS;
+    const uint col_lo = min(part * chunk, ncols);
+    const uint col_hi = min(col_lo + chunk, ncols);
+
+    // Pass 1: each thread finds its local max over its strided substream
+    float t_max = -INFINITY;
+    for (uint i = col_lo + tiitg; i < col_hi; i += NTH) {
+        const float v = src0_row[i];
+        t_max = max(t_max, v);
+    }
+
+    threadgroup float       s_tmax[NTH];
+    threadgroup float       s_sg_v[8];
+    threadgroup uint        s_sg_i[8];
+    threadgroup float       s_val[CAP];
+    threadgroup int32_t     s_idx[CAP];
+    threadgroup atomic_uint s_cnt;
+    threadgroup float       s_thresh;
+
+    s_tmax[tiitg] = t_max;
+    if (tiitg == 0) {
+        atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Find the top_k-th largest thread-max (guaranteed lower bound on partition's k-th largest)
+    for (uint r = 0; r < top_k; ++r) {
+        float bv = s_tmax[tiitg];
+        uint  bi = tiitg;
+        for (ushort m = 16; m > 0; m >>= 1) {
+            const float ov = simd_shuffle_xor(bv, m);
+            const uint  oi = simd_shuffle_xor(bi, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov; bi = oi;
+            }
+        }
+        if (tiisg == 0) {
+            s_sg_v[sgitg] = bv;
+            s_sg_i[sgitg] = bi;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            float gv = (tiisg < 8) ? s_sg_v[tiisg] : -INFINITY;
+            uint  gi = (tiisg < 8) ? s_sg_i[tiisg] : 0xFFFFFFFFu;
+            for (ushort m = 4; m > 0; m >>= 1) {
+                const float ov = simd_shuffle_xor(gv, m);
+                const uint  oi = simd_shuffle_xor(gi, m);
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov; gi = oi;
+                }
+            }
+            if (tiisg == 0) {
+                if (r == top_k - 1) {
+                    s_thresh = gv;
+                }
+                if (gi < NTH) {
+                    s_tmax[gi] = -INFINITY;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float thresh = s_thresh;
+
+    // Pass 2: collect all elements strictly > thresh (guaranteed from <= top_k-1 threads!)
+    if (t_max > thresh) {
+        for (uint i = col_lo + tiitg; i < col_hi; i += NTH) {
+            const float v = src0_row[i];
+            if (v > thresh) {
+                const uint pos = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
+                if (pos < CAP) {
+                    s_val[pos] = v;
+                    s_idx[pos] = (int32_t) i;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // If fewer than top_k strictly above thresh, also collect == thresh elements
+    const uint n_gt = atomic_load_explicit(&s_cnt, memory_order_relaxed);
+    if (n_gt < top_k && t_max >= thresh) {
+        for (uint i = col_lo + tiitg; i < col_hi; i += NTH) {
+            const float v = src0_row[i];
+            if (v == thresh) {
+                const uint pos = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
+                if (pos < CAP) {
+                    s_val[pos] = v;
+                    s_idx[pos] = (int32_t) i;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint n_cand = min(atomic_load_explicit(&s_cnt, memory_order_relaxed), CAP);
+
+    // Output buffers: [row][part][top_k] floats, then [row][part][top_k] int32s
+    const uint row_stride = N_PARTS * top_k;
+    const uint total_rows = args.ne01 * args.ne02 * args.ne03;
+    device float   * out_v = (device float   *) tmp + row * row_stride + part * top_k;
+    device int32_t * out_i = (device int32_t *) (tmp + (uint64_t) total_rows * row_stride * sizeof(float)) + row * row_stride + part * top_k;
+
+    // Extract top_k from s_val/s_idx[0..n_cand-1]
+    for (uint r = 0; r < top_k; ++r) {
+        float   bv = -INFINITY;
+        int32_t bi = 0x7FFFFFFF;
+        uint    bp = 0xFFFFFFFFu;
+        for (uint p = tiitg; p < n_cand; p += NTH) {
+            const float   v = s_val[p];
+            const int32_t idx = s_idx[p];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v; bi = idx; bp = p;
+            }
+        }
+        for (ushort m = 16; m > 0; m >>= 1) {
+            const float   ov = simd_shuffle_xor(bv, m);
+            const int32_t oi = simd_shuffle_xor(bi, m);
+            const uint    op = simd_shuffle_xor(bp, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov; bi = oi; bp = op;
+            }
+        }
+        if (tiisg == 0) {
+            s_sg_v[sgitg] = bv;
+            s_sg_i[sgitg] = bp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            float   gv = (tiisg < 8) ? s_sg_v[tiisg] : -INFINITY;
+            uint    gp = (tiisg < 8) ? s_sg_i[tiisg] : 0xFFFFFFFFu;
+            int32_t gi = (gp < n_cand) ? s_idx[gp] : 0x7FFFFFFF;
+            for (ushort m = 4; m > 0; m >>= 1) {
+                const float   ov = simd_shuffle_xor(gv, m);
+                const int32_t oi = simd_shuffle_xor(gi, m);
+                const uint    op = simd_shuffle_xor(gp, m);
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov; gi = oi; gp = op;
+                }
+            }
+            if (tiisg == 0) {
+                out_v[r] = gv;
+                out_i[r] = (gp < n_cand) ? gi : -1;
+                if (gp < n_cand) {
+                    s_val[gp] = -INFINITY;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Stage 2: 1 TG per row merges 32 * top_k candidates into final top_k indices (descending, smaller idx breaks ties).
+kernel void kernel_top_k_par_stage2_f32_i32(
+        constant ggml_metal_kargs_top_k & args,
+        device const char    * tmp,
+        device       int32_t * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiitg[[thread_index_in_threadgroup]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr uint N_PARTS = 32;
+    constexpr uint NTH     = 256;
+
+    const uint i01   = tgpig.y;
+    const uint i023  = tgpig.z;
+    const uint row   = i01 + args.ne01 * i023;
+    const uint top_k = args.top_k;
+    const uint n_cand = N_PARTS * top_k; // <= 1024
+    const uint total_rows = args.ne01 * args.ne02 * args.ne03;
+
+    device const float   * in_v = (device const float   *) tmp + row * n_cand;
+    device const int32_t * in_i = (device const int32_t *) (tmp + (uint64_t) total_rows * n_cand * sizeof(float)) + row * n_cand;
+    device       int32_t * dst_row = dst + row * top_k;
+
+    threadgroup float   s_val[1024];
+    threadgroup int32_t s_idx[1024];
+    threadgroup float   s_sg_v[8];
+    threadgroup uint    s_sg_p[8];
+
+    for (uint p = tiitg; p < n_cand; p += NTH) {
+        s_val[p] = in_v[p];
+        s_idx[p] = in_i[p];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint r = 0; r < top_k; ++r) {
+        float   bv = -INFINITY;
+        int32_t bi = 0x7FFFFFFF;
+        uint    bp = 0xFFFFFFFFu;
+        for (uint p = tiitg; p < n_cand; p += NTH) {
+            const float   v   = s_val[p];
+            const int32_t idx = s_idx[p];
+            if (idx >= 0 && (v > bv || (v == bv && idx < bi))) {
+                bv = v; bi = idx; bp = p;
+            }
+        }
+        for (ushort m = 16; m > 0; m >>= 1) {
+            const float   ov = simd_shuffle_xor(bv, m);
+            const int32_t oi = simd_shuffle_xor(bi, m);
+            const uint    op = simd_shuffle_xor(bp, m);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov; bi = oi; bp = op;
+            }
+        }
+        if (tiisg == 0) {
+            s_sg_v[sgitg] = bv;
+            s_sg_p[sgitg] = bp;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sgitg == 0) {
+            float   gv = (tiisg < 8) ? s_sg_v[tiisg] : -INFINITY;
+            uint    gp = (tiisg < 8) ? s_sg_p[tiisg] : 0xFFFFFFFFu;
+            int32_t gi = (gp < n_cand) ? s_idx[gp] : 0x7FFFFFFF;
+            for (ushort m = 4; m > 0; m >>= 1) {
+                const float   ov = simd_shuffle_xor(gv, m);
+                const int32_t oi = simd_shuffle_xor(gi, m);
+                const uint    op = simd_shuffle_xor(gp, m);
+                if (ov > gv || (ov == gv && oi < gi)) {
+                    gv = ov; gi = oi; gp = op;
+                }
+            }
+            if (tiisg == 0) {
+                dst_row[r] = (gp < n_cand) ? gi : 0;
+                if (gp < n_cand) {
+                    s_val[gp] = -INFINITY;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
 // fused SOFT_MAX or sqrt(softplus) + top-k + GET_ROWS (+ optional norm/scale) for MoE routing.
 // One SIMDgroup handles one token row; n_expert is limited to 1024 by the host.
 kernel void kernel_topk_moe_f32(
