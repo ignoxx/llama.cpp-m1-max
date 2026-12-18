@@ -19,7 +19,7 @@ if [[ "${QWEN4_VISION:-1}" != "0" && -f "$MMPROJ" ]]; then
 fi
 
 if [[ -f "$DFLASH2_MODEL" ]]; then
-  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-1}"
+  export LLAMA_DFLASH2_DCUT="${LLAMA_DFLASH2_DCUT:-0}"
   EXTRA_ARGS+=(
     -md "$DFLASH2_MODEL"
     --spec-type ngram-mod,draft-dflash2

@@ -466,8 +466,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
+    static const int pf16_min_n = []() {
+        const char * e = getenv("LLAMA_M1_PREFILL_F16_MIN_N");
+        return e ? atoi(e) : 4;
+    }();
     auto pick_pf16 = [&](ggml_tensor * w) -> ggml_tensor * {
-        if (nt >= 32 && (!loras || loras->empty())) {
+        if (nt >= pf16_min_n && (!loras || loras->empty())) {
             auto it = q4m.prefill_f16.find(w);
             if (it != q4m.prefill_f16.end()) {
                 return it->second;
@@ -825,9 +829,13 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
 
     if (model.layers[il].wqkv_z) {
         // qkv and z read the same input: one matmul, then the qkv rows and the z rows
+        static const int pf16_min_n = []() {
+            const char * e = getenv("LLAMA_M1_PREFILL_F16_MIN_N");
+            return e ? atoi(e) : 4;
+        }();
         const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
         ggml_tensor * w = model.layers[il].wqkv_z;
-        if (n_seq_tokens * n_seqs >= 32 && (!loras || loras->empty())) {
+        if (n_seq_tokens * n_seqs >= pf16_min_n && (!loras || loras->empty())) {
             auto it = q4m.prefill_f16.find(w);
             if (it != q4m.prefill_f16.end()) {
                 w = it->second;
@@ -1235,9 +1243,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cb(cur, "attn_gated", il);
 
     {
+        static const int pf16_min_n = []() {
+            const char * e = getenv("LLAMA_M1_PREFILL_F16_MIN_N");
+            return e ? atoi(e) : 4;
+        }();
         const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
         ggml_tensor * w = model.layers[il].wo;
-        if (n_tokens >= 32 && (!loras || loras->empty())) {
+        if (n_tokens >= pf16_min_n && (!loras || loras->empty())) {
             auto it = q4m.prefill_f16.find(w);
             if (it != q4m.prefill_f16.end()) {
                 w = it->second;
@@ -1407,9 +1419,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(final_output, "final_output", il);
 
     {
+        static const int pf16_min_n = []() {
+            const char * e = getenv("LLAMA_M1_PREFILL_F16_MIN_N");
+            return e ? atoi(e) : 4;
+        }();
         const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
         ggml_tensor * w = model.layers[il].ssm_out;
-        if (n_tokens >= 32 && (!loras || loras->empty())) {
+        if (n_tokens >= pf16_min_n && (!loras || loras->empty())) {
             auto it = q4m.prefill_f16.find(w);
             if (it != q4m.prefill_f16.end()) {
                 w = it->second;
@@ -1465,8 +1481,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp = nullptr;
         if ((size_t) il < q4m.shexp_gate_up.size() && q4m.shexp_gate_up[il] != nullptr && (!loras || loras->empty())) {
+            static const int pf16_min_n = []() {
+                const char * e = getenv("LLAMA_M1_PREFILL_F16_MIN_N");
+                return e ? atoi(e) : 4;
+            }();
             auto pick_pf16_ffn = [&](ggml_tensor * w) -> ggml_tensor * {
-                if (n_tokens >= 32) {
+                if (n_tokens >= pf16_min_n) {
                     auto it = q4m.prefill_f16.find(w);
                     if (it != q4m.prefill_f16.end()) {
                         return it->second;
