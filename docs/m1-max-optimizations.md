@@ -71,6 +71,19 @@ Model: `Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf` (`30.34 GiB`, `Q4_0` MoE exps + b
 
 ---
 
+## Custom Model Recipe (`Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf`)
+
+1. **Bake Heretic v2 LoRA** (keeping base quant types, commit `609808a89`):
+   `./build-release/bin/llama-export-lora -m <base-IQ4_XS.gguf> --lora <Qwen4-35B-A3B-Heretic-LoRA.gguf> -o Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf`
+2. **Convert MoE experts only (`ffn_{gate,up,down}_exps`) to zero-LUT `Q4_0`** (all other tensors untouched; or run directly from NAS `BF16` without `--allow-requantize`):
+   ```sh
+   ./build-release/bin/llama-quantize --allow-requantize --leave-output-tensor \
+     --tensor-type "per_layer_token_embd=iq4_nl" --tensor-type "attn_qkv_gate=q5_K" --tensor-type "token_embd=q5_K" \
+     --tensor-type "ssm_out|ssm_beta_alpha|attn_q\.|attn_output|attn_k\.|attn_v\.|hc_.*_down_inject|shexp=q8_0" \
+     --tensor-type "hc_.*_up=q6_K" --tensor-type "blk\.[0-9]+\.ffn_(gate|up|down)_exps=q4_0" \
+     Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf Q4_0 8
+   ```
+
 ## High-ROI Open Targets
 
 1. **Trim GGUF `<26.8 GiB` (lossy, PPL-gated):** Eliminates `~20-30 ms` layer `0-9` eviction tax (`+20-30 tok/s` `pp512`, `+10-15%` `tg64`) by re-quantizing `Q5_K` `attn_qkv_gate` / `Q8_0` `hc_*`/shexp or `down_exps`.
