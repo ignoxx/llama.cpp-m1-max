@@ -1318,7 +1318,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                static const int q8_skinny_nsg = getenv("GGML_METAL_Q8_SKINNY_NSG") ? atoi(getenv("GGML_METAL_Q8_SKINNY_NSG")) : 8;
+                nsg = (op->src[0]->ne[1] <= 512 && op->src[0]->ne[0] >= 2048) ? q8_skinny_nsg : N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
@@ -1936,7 +1937,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_Q8_0:
             {
-                nsg = N_SG_Q8_0;
+                static const int q8_skinny_nsg = getenv("GGML_METAL_Q8_SKINNY_NSG") ? atoi(getenv("GGML_METAL_Q8_SKINNY_NSG")) : 8;
+                nsg = (op->src[0]->ne[1] <= 512 && op->src[0]->ne[0] >= 2048) ? q8_skinny_nsg : N_SG_Q8_0;
                 nr0 = N_R0_Q8_0;
                 smem = 32*sizeof(float)*N_R0_Q8_0;
             } break;
