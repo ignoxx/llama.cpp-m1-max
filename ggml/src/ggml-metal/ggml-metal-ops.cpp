@@ -2171,6 +2171,8 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
         memcpy(&nb_sto_slot, (const int32_t *) op->op_params + 2, sizeof(nb_sto_slot));
     }
 
+    const int32_t dil = (int32_t) (past->ne[0] / (cw->ne[0] - 1));
+
     ggml_metal_kargs_ssm_conv_split args = {
         /*.n           =*/ (int32_t) cw->ne[0],
         /*.d_inner     =*/ (int32_t) cw->ne[1],
@@ -2182,7 +2184,7 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
         /*.kw          =*/ kw,
         /*.out_scale   =*/ ggml_get_op_params_f32(op, 0),
         /*.apply_silu  =*/ ggml_get_op_params_i32(op, 4),
-        /*._pad        =*/ 0,
+        /*.dil         =*/ dil,
         /*.nb_p1       =*/ past->nb[1],
         /*.nb_x1       =*/ cur->nb[1],
         /*.nb_c1       =*/ cw->nb[1],
@@ -2201,12 +2203,12 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
     // so past and state_out can safely alias in-place and weights/past are loaded once.
     // For larger batches (n_t > 8, prefill), run conv with has_sto=0 (using 8-token sliding window when
     // n <= 8 && !taps), then barrier and run the companion state-store pass so past/sto aliasing is race-free.
-    const bool small_batch  = op->ne[1] <= 8 && cw->ne[0] <= 8;
+    const bool small_batch  = dil == 1 && op->ne[1] <= 8 && cw->ne[0] <= 8;
     const bool defer_sto    = !small_batch && sto != nullptr;
-    const bool use_n4_v4    = !getenv("GGML_SSM_N4_DISABLE") && !small_batch && cw->ne[0] == 4 && taps == nullptr &&
+    const bool use_n4_v4    = dil == 1 && !getenv("GGML_SSM_N4_DISABLE") && !small_batch && cw->ne[0] == 4 && taps == nullptr &&
         (cw->ne[1] % 4 == 0) && (cur->nb[1] % 16 == 0) && (op->nb[1] % 16 == 0) &&
         (!res || res->nb[1] % 16 == 0);
-    const bool use_window8  = !small_batch && !use_n4_v4 && cw->ne[0] <= 8 && taps == nullptr;
+    const bool use_window8  = dil == 1 && !small_batch && !use_n4_v4 && cw->ne[0] <= 8 && taps == nullptr;
 
     if (defer_sto) {
         args.has_sto = 0;

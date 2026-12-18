@@ -1767,7 +1767,7 @@ kernel void kernel_ssm_conv_split_f32(
     device const float * p  = (device const float *) (past + c*args.nb_p1);
     device const float * w  = (device const float *) (cw   + c*args.nb_c1);
 
-    if (args.n_t <= 8 && n <= 8) {
+    if (args.dil == 1 && args.n_t <= 8 && n <= 8) {
         // Load past[0..n-2] and w[0..n-1] once into registers (race-free even when past aliases sto)
         float hist[15];
         float wreg[8];
@@ -1808,7 +1808,7 @@ kernel void kernel_ssm_conv_split_f32(
         return;
     }
 
-    if (n <= 8 && !args.has_taps && !args.has_sto) {
+    if (args.dil == 1 && n <= 8 && !args.has_taps && !args.has_sto) {
         // Prefill fast path: 1 thread handles 8 consecutive tokens along t with a register sliding window.
         // Loads weights once per 8 tokens and reads each cur[t][c] once instead of n times.
         const int t0 = t * 8;
@@ -1848,10 +1848,13 @@ kernel void kernel_ssm_conv_split_f32(
 
     device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + t*args.nb_t2);
 
+    const int dil  = args.dil;
+    const int hist = (n - 1) * dil;
+
     float sumf = 0.0f;
     for (int k = 0; k < n; ++k) {
-        const int j = t + k;
-        const float xv = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+        const int j = t + k * dil;
+        const float xv = j < hist ? p[j] : ((device const float *) (cur + (uint64_t)(j - hist)*args.nb_x1))[c];
         sumf += xv*(args.has_taps ? w[k] + tp[k] : w[k]);
     }
     sumf *= args.out_scale;
@@ -1866,10 +1869,10 @@ kernel void kernel_ssm_conv_split_f32(
     if (args.has_sto) {
         const int s = (args.n_t - 1) - t;
         if (s < args.kw) {
-            device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*(n - 1);
-            for (int k = 0; k < n - 1; ++k) {
+            device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*hist;
+            for (int k = 0; k < hist; ++k) {
                 const int j = (t + 1) + k;
-                st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+                st[k] = j < hist ? p[j] : ((device const float *) (cur + (uint64_t)(j - hist)*args.nb_x1))[c];
             }
         }
     }
@@ -1949,7 +1952,8 @@ kernel void kernel_ssm_conv_split_sto_f32(
         return;
     }
 
-    const int n = args.n;
+    const int n    = args.n;
+    const int hist = (n - 1) * args.dil;
     device const float * p = (device const float *) (past + c*args.nb_p1);
 
     for (int s = 0; s < args.kw; ++s) {
@@ -1957,10 +1961,10 @@ kernel void kernel_ssm_conv_split_sto_f32(
         if (t < 0) {
             break;
         }
-        device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*(n - 1);
-        for (int k = 0; k < n - 1; ++k) {
+        device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*hist;
+        for (int k = 0; k < hist; ++k) {
             const int j = (t + 1) + k;
-            st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+            st[k] = j < hist ? p[j] : ((device const float *) (cur + (uint64_t)(j - hist)*args.nb_x1))[c];
         }
     }
 }

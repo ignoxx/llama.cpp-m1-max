@@ -1637,23 +1637,55 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     const int64_t n_seqs       = ubatch.n_seqs;
     const int64_t n_seq_tokens = ubatch.n_seq_tokens;
 
-    // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
-    ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
-            ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
-            hist, hc_dim, il);
-
     ggml_tensor * w = model.layers[il].ple_conv1d;
+    ggml_tensor * conv_out = nullptr;
 
-    ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
-    ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
-    ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
-    ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
-    ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
-    y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
-    ggml_tensor * conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+    if (!cparams.rs_replay && n_seqs == 1 && !getenv("LLAMA_PLE_CONV_SPLIT_DISABLE")) {
+        // Fused dilated causal conv + state store + SiLU (eliminates CONCAT + IM2COL + MUL_MAT + CONT/PERMUTE + SILU)
+        ggml_tensor * ple_states_all = inp->mctx->get_p_l(il);
+        const int64_t row_total = ple_states_all->ne[0];
+        GGML_ASSERT(hist * hc_dim == row_total);
 
-    conv_out = ggml_silu(ctx0, conv_out);
-    conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+        auto it = rs_rows.find(ple_states_all);
+        if (it == rs_rows.end()) {
+            it = rs_rows.emplace(ple_states_all, build_rs(inp, ple_states_all, row_total, n_seqs)).first;
+        }
+        ggml_tensor * past2 = ggml_reshape_2d(ctx0, it->second, hist, hc_dim);
+        ggml_tensor * w2    = ggml_reshape_2d(ctx0, w, kern, hc_dim);
+        if (w2->type != GGML_TYPE_F32) {
+            w2 = ggml_cast(ctx0, w2, GGML_TYPE_F32);
+        }
+
+        const size_t row_size = ple_states_all->nb[1];
+        ggml_tensor * cell = ggml_view_2d(ctx0, ple_states_all, hist * hc_dim, 1, row_size,
+                inp->mctx->get_head() * row_size);
+        conv_out = ggml_ssm_conv_split_to(ctx0, past2, normalized, w2, nullptr, nullptr, cell, 1.0f);
+        conv_out->op_params[4] = 1; // apply_silu
+        if (cparams.n_rs_seq > 0) {
+            const int32_t kw = (int32_t) std::min<int64_t>(n_seq_tokens, (int64_t) cparams.n_rs_seq + 1);
+            const uint64_t nb_sto_slot = (uint64_t) inp->mctx->get_size() * row_size;
+            conv_out->op_params[1] = kw;
+            memcpy((int32_t *) conv_out->op_params + 2, &nb_sto_slot, sizeof(nb_sto_slot));
+        }
+        ggml_build_forward_expand(gf, conv_out);
+        conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+    } else {
+        // [hist + n_seq_tokens, hc_dim, n_seqs], tokens on ne[0]
+        ggml_tensor * padded = build_conv_state_at(inp, inp->mctx->get_p_l(il),
+                ggml_reshape_3d(ctx0, normalized, hc_dim, n_seq_tokens, n_seqs),
+                hist, hc_dim, il);
+
+        ggml_tensor * padded2 = ggml_reshape_3d(ctx0, padded, padded->ne[0], 1, hc_dim * n_seqs);
+        ggml_tensor * kshape = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, kern, 1);
+        ggml_tensor * im = ggml_im2col(ctx0, kshape, padded2, 1, 0, 0, 0, dil, 0, false, GGML_TYPE_F32);
+        ggml_tensor * x = ggml_reshape_4d(ctx0, im, kern, n_seq_tokens, hc_dim, n_seqs);
+        ggml_tensor * y = ggml_mul_mat(ctx0, w, x);
+        y = ggml_cont(ctx0, ggml_permute(ctx0, y, 2, 1, 0, 3));
+        conv_out = ggml_reshape_3d(ctx0, y, hc_dim, n_seq_tokens, n_seqs);
+
+        conv_out = ggml_silu(ctx0, conv_out);
+        conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
+    }
     cb(conv_out, "ple_conv_out", il);
 
     return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));

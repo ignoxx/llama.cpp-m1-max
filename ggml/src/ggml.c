@@ -5911,7 +5911,7 @@ struct ggml_tensor * ggml_ssm_conv_split_to(
     const int64_t n_t     = cur->ne[1];
 
     GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && c_w->type == GGML_TYPE_F32);
-    GGML_ASSERT(past->nb[0] == sizeof(float) && past->ne[0] == d_conv - 1 && past->ne[1] == d_inner && ggml_nrows(past) == d_inner);
+    GGML_ASSERT(past->nb[0] == sizeof(float) && d_conv > 1 && past->ne[0] % (d_conv - 1) == 0 && past->ne[1] == d_inner && ggml_nrows(past) == d_inner);
     GGML_ASSERT(cur->nb[0] == sizeof(float) && cur->ne[0] == d_inner && ggml_is_matrix(cur) && ggml_is_contiguous(c_w));
     if (taps) {
         GGML_ASSERT(taps->type == GGML_TYPE_F32 && ggml_is_contiguous(taps));
@@ -5923,7 +5923,7 @@ struct ggml_tensor * ggml_ssm_conv_split_to(
     }
     if (state_out) {
         GGML_ASSERT(state_out->type == GGML_TYPE_F32 && ggml_is_contiguous(state_out) &&
-                ggml_nelements(state_out) == (d_conv - 1)*d_inner);
+                ggml_nelements(state_out) == past->ne[0]*d_inner);
     }
 
     struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_inner, n_t);

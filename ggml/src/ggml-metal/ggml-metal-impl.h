@@ -1078,7 +1078,7 @@ typedef struct {
     int32_t  kw;          // rollback slots to write (1..n_t)
     float    out_scale;
     int32_t  apply_silu;  // 1: fuse SiLU activation on output y
-    int32_t  _pad;
+    int32_t  dil;         // dilation (>= 1); past has (n - 1)*dil elements per channel
     uint64_t nb_p1;       // past, per channel
     uint64_t nb_x1;       // cur, per token
     uint64_t nb_c1;       // weights, per channel
