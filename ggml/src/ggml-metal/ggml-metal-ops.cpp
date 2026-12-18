@@ -2197,20 +2197,57 @@ int ggml_metal_op_ssm_conv_split(ggml_metal_op_t ctx, int idx) {
 
     const int nth = 256;
 
-    ggml_metal_encoder_set_pipeline(enc, pipeline);
-    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cw),   3);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps ? taps : cw), 4);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res ? res : cw),   5);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sto ? sto : op),   6);
-    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   7);
-
     // For small batches (n_t <= 8, decode & spec verify), 1 thread per channel handles all t in registers
     // so past and state_out can safely alias in-place and weights/past are loaded once.
-    const uint32_t grid_y = (op->ne[1] <= 8 && cw->ne[0] <= 8) ? 1u : (uint32_t) op->ne[1];
-    ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, grid_y, 1, nth, 1, 1);
+    // For larger batches (n_t > 8, prefill), run conv with has_sto=0 (using 8-token sliding window when
+    // n <= 8 && !taps), then barrier and run the companion state-store pass so past/sto aliasing is race-free.
+    const bool small_batch  = op->ne[1] <= 8 && cw->ne[0] <= 8;
+    const bool defer_sto    = !small_batch && sto != nullptr;
+    const bool use_n4_v4    = !getenv("GGML_SSM_N4_DISABLE") && !small_batch && cw->ne[0] == 4 && taps == nullptr &&
+        (cw->ne[1] % 4 == 0) && (cur->nb[1] % 16 == 0) && (op->nb[1] % 16 == 0) &&
+        (!res || res->nb[1] % 16 == 0);
+    const bool use_window8  = !small_batch && !use_n4_v4 && cw->ne[0] <= 8 && taps == nullptr;
+
+    if (defer_sto) {
+        args.has_sto = 0;
+    }
+
+    if (use_n4_v4) {
+        auto p_n4 = ggml_metal_library_get_pipeline_ssm_conv_split_n4(lib);
+        ggml_metal_encoder_set_pipeline(enc, p_n4);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cw),   3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res ? res : cw), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   5);
+        const int n_c4 = (int) (cw->ne[1] / 4);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (n_c4 + nth - 1)/nth, (uint32_t) ((op->ne[1] + 15)/16), 1, nth, 1, 1);
+    } else {
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cw),   3);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps ? taps : cw), 4);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res ? res : cw),   5);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sto ? sto : op),   6);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   7);
+
+        const uint32_t grid_y = small_batch ? 1u : (use_window8 ? (uint32_t) ((op->ne[1] + 7)/8) : (uint32_t) op->ne[1]);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, grid_y, 1, nth, 1, 1);
+    }
+
+    if (defer_sto) {
+        ggml_metal_encoder_memory_barrier(enc);
+        auto p_sto = ggml_metal_library_get_pipeline_ssm_conv_split_sto(lib);
+        ggml_metal_encoder_set_pipeline(enc, p_sto);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cur),  2);
+        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sto),  3);
+        ggml_metal_encoder_dispatch_threadgroups(enc, (cw->ne[1] + nth - 1)/nth, 1, 1, nth, 1, 1);
+    }
 
     return 1;
 }

@@ -1808,6 +1808,44 @@ kernel void kernel_ssm_conv_split_f32(
         return;
     }
 
+    if (n <= 8 && !args.has_taps && !args.has_sto) {
+        // Prefill fast path: 1 thread handles 8 consecutive tokens along t with a register sliding window.
+        // Loads weights once per 8 tokens and reads each cur[t][c] once instead of n times.
+        const int t0 = t * 8;
+        if (t0 >= args.n_t) {
+            return;
+        }
+        float wreg[8];
+        for (int k = 0; k < n; ++k) {
+            wreg[k] = w[k];
+        }
+        float win[8];
+        for (int k = 0; k < n - 1; ++k) {
+            const int j = t0 + k;
+            win[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
+        }
+        const int t_end = min(t0 + 8, args.n_t);
+        for (int ti = t0; ti < t_end; ++ti) {
+            win[n - 1] = ((device const float *) (cur + ti*args.nb_x1))[c];
+            float sumf = 0.0f;
+            for (int k = 0; k < n; ++k) {
+                sumf += win[k] * wreg[k];
+            }
+            sumf *= args.out_scale;
+            if (args.has_res) {
+                sumf += ((device const float *) (res + ti*args.nb_r1))[c];
+            }
+            if (args.apply_silu) {
+                sumf = sumf / (1.0f + exp(-sumf));
+            }
+            ((device float *) (dst + ti*args.nb1))[c] = sumf;
+            for (int k = 0; k < n - 1; ++k) {
+                win[k] = win[k + 1];
+            }
+        }
+        return;
+    }
+
     device const float * tp = (device const float *) (taps + (c/args.per_h)*args.nb_t1 + t*args.nb_t2);
 
     float sumf = 0.0f;
@@ -1833,6 +1871,96 @@ kernel void kernel_ssm_conv_split_f32(
                 const int j = (t + 1) + k;
                 st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
             }
+        }
+    }
+}
+
+// Prefill fast path for n==4, no taps, no inline sto, d_inner%4==0:
+// 1 thread handles 4 consecutive channels x 16 consecutive tokens in pure float4 registers (zero stack spill).
+kernel void kernel_ssm_conv_split_n4_f32(
+        constant ggml_metal_kargs_ssm_conv_split & args,
+        device const char * past,
+        device const char * cur,
+        device const char * cw,
+        device const char * res,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c4 = tgpig.x*ntg.x + tpitg.x;
+    const int c  = c4 * 4;
+    const int t0 = tgpig.y * 16;
+    if (c >= args.d_inner || t0 >= args.n_t) {
+        return;
+    }
+
+    device const float * w_c0 = (device const float *) (cw + (c + 0)*args.nb_c1);
+    device const float * w_c1 = (device const float *) (cw + (c + 1)*args.nb_c1);
+    device const float * w_c2 = (device const float *) (cw + (c + 2)*args.nb_c1);
+    device const float * w_c3 = (device const float *) (cw + (c + 3)*args.nb_c1);
+
+    const float4 w0 = float4(w_c0[0], w_c1[0], w_c2[0], w_c3[0]);
+    const float4 w1 = float4(w_c0[1], w_c1[1], w_c2[1], w_c3[1]);
+    const float4 w2 = float4(w_c0[2], w_c1[2], w_c2[2], w_c3[2]);
+    const float4 w3 = float4(w_c0[3], w_c1[3], w_c2[3], w_c3[3]);
+
+    device const float * p0 = (device const float *) (past + (c + 0)*args.nb_p1);
+    device const float * p1 = (device const float *) (past + (c + 1)*args.nb_p1);
+    device const float * p2 = (device const float *) (past + (c + 2)*args.nb_p1);
+    device const float * p3 = (device const float *) (past + (c + 3)*args.nb_p1);
+
+    float4 x0 = (t0 + 0 < 3) ? float4(p0[t0 + 0], p1[t0 + 0], p2[t0 + 0], p3[t0 + 0])
+                             : *((device const float4 *) (cur + (uint64_t)(t0 - 3)*args.nb_x1) + c4);
+    float4 x1 = (t0 + 1 < 3) ? float4(p0[t0 + 1], p1[t0 + 1], p2[t0 + 1], p3[t0 + 1])
+                             : *((device const float4 *) (cur + (uint64_t)(t0 - 2)*args.nb_x1) + c4);
+    float4 x2 = (t0 + 2 < 3) ? float4(p0[t0 + 2], p1[t0 + 2], p2[t0 + 2], p3[t0 + 2])
+                             : *((device const float4 *) (cur + (uint64_t)(t0 - 1)*args.nb_x1) + c4);
+
+    const int t_end = min(t0 + 16, args.n_t);
+    for (int ti = t0; ti < t_end; ++ti) {
+        const float4 x3 = *((device const float4 *) (cur + (uint64_t)ti*args.nb_x1) + c4);
+        float4 sumf = fma(x3, w3, fma(x2, w2, fma(x1, w1, x0 * w0)));
+        sumf *= args.out_scale;
+        if (args.has_res) {
+            sumf += *((device const float4 *) (res + (uint64_t)ti*args.nb_r1) + c4);
+        }
+        if (args.apply_silu) {
+            sumf = sumf / (1.0f + exp(-sumf));
+        }
+        *((device float4 *) (dst + (uint64_t)ti*args.nb1) + c4) = sumf;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
+}
+
+// Companion state-store pass for kernel_ssm_conv_split_f32 when n_t > 8 (dispatched after a barrier
+// so past and sto can safely alias in-place).
+kernel void kernel_ssm_conv_split_sto_f32(
+        constant ggml_metal_kargs_ssm_conv_split & args,
+        device const char * past,
+        device const char * cur,
+        device       char * sto,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg.x;
+    if (c >= args.d_inner) {
+        return;
+    }
+
+    const int n = args.n;
+    device const float * p = (device const float *) (past + c*args.nb_p1);
+
+    for (int s = 0; s < args.kw; ++s) {
+        const int t = (args.n_t - 1) - s;
+        if (t < 0) {
+            break;
+        }
+        device float * st = (device float *) (sto + (size_t) s * args.nb_sto_slot) + c*(n - 1);
+        for (int k = 0; k < n - 1; ++k) {
+            const int j = (t + 1) + k;
+            st[k] = j < n - 1 ? p[j] : ((device const float *) (cur + (j - (n - 1))*args.nb_x1))[c];
         }
     }
 }

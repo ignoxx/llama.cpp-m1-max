@@ -1263,7 +1263,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     cb(state, "state_predelta", il);
 
     ggml_tensor * conv_output_silu = nullptr;
-    if (!cparams.rs_replay && n_seqs == 1 && n_seq_tokens == 1 &&
+    if (!cparams.rs_replay && n_seqs == 1 && n_seq_tokens >= 1 &&
             conv_kernel_size <= 8 && !getenv("LLAMA_CONV_SPLIT_DISABLE")) {
         // Fused conv + state store + SiLU (eliminates CONCAT + CPY + SSM_CONV + SILU -> 1 kernel)
         const int64_t state_cols = conv_kernel_size - 1;
