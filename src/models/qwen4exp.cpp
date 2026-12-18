@@ -366,6 +366,7 @@ void llama_model_qwen4exp::post_load_data() {
     const bool do_hc_scale     = !getenv("LLAMA_M1_HC_SCALE_DISABLE");
     const bool do_shexp_stack  = !getenv("LLAMA_M1_SHEXP_STACK_DISABLE");
     const bool do_prefill_f16  = !getenv("LLAMA_M1_PREFILL_F16_DISABLE");
+    const bool do_prefill_q8   = !getenv("LLAMA_M1_PREFILL_F16_Q8_DISABLE");
 
     auto make_prefill_f16 = [&](ggml_tensor * w) {
         if (!w || !w->buffer || w->type == GGML_TYPE_F16 || w_scales.get(w)) {
@@ -424,6 +425,14 @@ void llama_model_qwen4exp::post_load_data() {
                     make_prefill_f16(wu);
                 }
             }
+            if (do_prefill_q8) {
+                make_prefill_f16(layer.hc_attn_down_inject);
+                make_prefill_f16(layer.hc_ffn_down_inject);
+                make_prefill_f16(layer.ssm_out);
+                make_prefill_f16(layer.wo);
+                make_prefill_f16(shexp_gate_up[il]);
+                make_prefill_f16(layer.ffn_down_shexp);
+            }
         }
     }
 
@@ -472,7 +481,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     if (w_down_inject) {
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
-        ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+        ggml_tensor * lo_inject = build_lora_mm(pick_pf16(w_down_inject), xn);
         // scale the combined rows before the split; both lo and inject use 1/hc (folded into w_norm_use when enabled)
         if (!use_pre_scaled_norm) {
             lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
@@ -1225,7 +1234,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     cur = ggml_reshape_2d(ctx0, cur, n_embd_head * n_head, n_tokens);
     cb(cur, "attn_gated", il);
 
-    cur = build_lora_mm(model.layers[il].wo, cur);
+    {
+        const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+        ggml_tensor * w = model.layers[il].wo;
+        if (n_tokens >= 32 && (!loras || loras->empty())) {
+            auto it = q4m.prefill_f16.find(w);
+            if (it != q4m.prefill_f16.end()) {
+                w = it->second;
+            }
+        }
+        cur = build_lora_mm(w, cur);
+    }
     cb(cur, "attn_output", il);
 
     return cur;
@@ -1387,7 +1406,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
     ggml_tensor * final_output = ggml_reshape_2d(ctx0, attn_out_norm, head_v_dim * num_v_heads, n_seq_tokens * n_seqs);
     cb(final_output, "final_output", il);
 
-    cur = build_lora_mm(model.layers[il].ssm_out, final_output);
+    {
+        const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+        ggml_tensor * w = model.layers[il].ssm_out;
+        if (n_tokens >= 32 && (!loras || loras->empty())) {
+            auto it = q4m.prefill_f16.find(w);
+            if (it != q4m.prefill_f16.end()) {
+                w = it->second;
+            }
+        }
+        cur = build_lora_mm(w, final_output);
+    }
     cb(cur, "linear_attn_out", il);
 
     return cur;
@@ -1428,12 +1457,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
     if (model.layers[il].ffn_up_shexp != nullptr) {
         ggml_tensor * ffn_shexp = nullptr;
         if ((size_t) il < q4m.shexp_gate_up.size() && q4m.shexp_gate_up[il] != nullptr && (!loras || loras->empty())) {
-            ggml_tensor * gu = build_lora_mm(q4m.shexp_gate_up[il], cur);
+            auto pick_pf16_ffn = [&](ggml_tensor * w) -> ggml_tensor * {
+                if (n_tokens >= 32) {
+                    auto it = q4m.prefill_f16.find(w);
+                    if (it != q4m.prefill_f16.end()) {
+                        return it->second;
+                    }
+                }
+                return w;
+            };
+            ggml_tensor * gu = build_lora_mm(pick_pf16_ffn(q4m.shexp_gate_up[il]), cur);
             const int64_t n_half = gu->ne[0] / 2;
             ggml_tensor * g = ggml_view_2d(ctx0, gu, n_half, gu->ne[1], gu->nb[1], 0);
             ggml_tensor * u = ggml_view_2d(ctx0, gu, n_half, gu->ne[1], gu->nb[1], n_half * gu->nb[0]);
             ffn_shexp = ggml_swiglu_split(ctx0, g, u);
-            ffn_shexp = build_lora_mm(model.layers[il].ffn_down_shexp, ffn_shexp);
+            ffn_shexp = build_lora_mm(pick_pf16_ffn(model.layers[il].ffn_down_shexp), ffn_shexp);
         } else {
             ffn_shexp = build_ffn(cur,
                 model.layers[il].ffn_up_shexp, NULL,

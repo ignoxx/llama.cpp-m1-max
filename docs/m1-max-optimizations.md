@@ -24,7 +24,8 @@ Model: `Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf` (`29.83 GiB`, baked Heretic LoR
 
 | Commit | Area | Change | Measured win | Kill switch / notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `HEAD` | Qwen4 prefill | Dual-representation prefill `F16` shadow weights for `Q5_K` `attn_qkv_gate` (`1.44 GiB`) + `Q6_K` `hc_*_up` (`0.32 GiB`); decode keeps compact quants | `attn_qkv_gate 6585->3795 us/L` (`6.79 TFLOPs`, 1.74x), `pp2048 483->518` (`+7.2%`), `tg64` unchanged, bit-exact PPL | `LLAMA_M1_PREFILL_F16_DISABLE=1`; `+1.76 GiB` RAM |
+| `HEAD` | MoE + Qwen4 | Cache `mul_mm_id` `map0` across `gate/up/down_exps` (48B dual indirect header) + extend prefill `F16` shadow to `Q8_0` dense (`hc_down_inject`, `ssm_out`, `wo`, `shexp`) | `pp512 +14.2` (`603.5->617.7`), `pp2048 570->583.4` (`+100` over pre-F16 baseline), `tg64 44.7`, bit-exact PPL `4.2100` | `GGML_METAL_MMID_CACHE_DISABLE=1`, `LLAMA_M1_PREFILL_F16_Q8_DISABLE=1` |
+| `f41641d95` | Qwen4 prefill | Dual-representation prefill `F16` shadow weights for `Q5_K` `attn_qkv_gate` (`1.44 GiB`) + `Q6_K` `hc_*_up` (`0.32 GiB`); decode keeps compact quants | `attn_qkv_gate 6585->3795 us/L` (`6.79 TFLOPs`, 1.74x), `pp2048 483->518` (`+7.2%`), `tg64` unchanged, bit-exact PPL | `LLAMA_M1_PREFILL_F16_DISABLE=1`; `+1.76 GiB` RAM |
 | `7908eb533` | MoE prefill | Indirect dispatch for `kernel_mul_mm_id` (skip ~244k empty TG launches/`pp512`) | `+1.4 tok/s` `pp512` | `GGML_METAL_MMID_IND_DISABLE=1` |
 | `6ffabbc3b` | Qwen4 PLE | Dilated `SSM_CONV_SPLIT` (`dil=3`) replacing `IM2COL+CONCAT+MUL_MAT+CONT+SILU` | `-6 ms/pp512` (`->654.8`), `tg64 ->46.86` | `LLAMA_PLE_CONV_SPLIT_DISABLE=1`; cast F16 conv weights to F32 |
 | `6b910f9aa` | Qwen4 attn | Skip `ggml_cont_2d` on attn gate; `UNARY_SIGMOID_MUL` fuses strided 3D view | `-5 ms/pp512` (`->649`) | Lossless |
@@ -59,7 +60,8 @@ Model: `Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf` (`29.83 GiB`, baked Heretic LoR
 | GEMM | Vectorized `vec<S0,4>` `sa` stores + `simdgroup_load(..., transpose=true)` | `595` vs `635 tok/s` | Apple GPU transposed `simdgroup_load` adds overhead inside inner `ik` loop | Newer Apple GPU arch / Metal compiler improves transposed load |
 | Dequant | Simple `uchar4`/`uint2` rewrite of `dequantize_iq4_xs` & `dequantize_q5_K` | `508` vs `522 tok/s` (neutral/slightly slower) | Existing scalar loads already coalesce; extra bit-packing ALU | Different quant layout or compiler |
 | Dequant | FP16 vectorized `dequantize_q5_K` | `619` vs `634 tok/s` (`5476` vs `5377 us/L`), PPL `2.4252` | Half-precision ALU + conversion overhead + slight accuracy drift | Native FP16 scale format |
-| Flash Attn | Naive `dk256_dv256_steel` (`NSG=4`, Q+O in regs) | `493` vs `509 tok/s` | `mq[32]+mo[32]` (~100 regs) spilled to thread-local memory | **Split-DV (`128+128`)** register-resident steel FA (halves `mo` regs) |
+| Flash Attn | Naive `dk256_dv256_steel` (`NSG=4`, Q+O in regs) | `493` vs `509 tok/s` | `mq[32]+mo[32]` (~100 regs) spilled to thread-local memory | Hardware with `>=256` regs/thread |
+| Flash Attn | `Q`-in-shmem `dk256_dv256_steel` (`NSG=4` `25.6 KB` aliased 4-barrier; `NSG=2` `25.7 KB` 2-barrier) | `NSG=4`: `pp4096 512` vs `527 tok/s` (though `-16%` FA at `n_kv=2048`); `NSG=2`: `15.5` vs `8.0 ms/L` | `25.6 KB` shmem caps at 1 TG/core (`NSG=4` pays 4 barriers/16 keys; `NSG=2` starves latency hiding) | `n_kv >= 8192` or hardware with `>=64 KB` TG mem/core |
 | Flash Attn | `dk256_dv256_q16` / `NSG=8` on `fa_common.metal` | `pp512 632.7-633.1` vs `634.9`; `pp2048 572.6-584.0` vs `589.6` | `Q8+NSG4` (`16 KB`, 2 TGs/core) beats `Q16` (`32 KB`, 1 TG/core) & `NSG8` | Smaller `DK/DV` heads (`<=128`) |
 | GDN | `GDN R=8` (8 rows/simdgroup) | `1541` vs `1417 us/L` | Register pressure / spill vs `R=4` | Smaller state dim or higher reg budget |
 | GDN | Pipelined `float4` `simd_sum` in `GDN R=4` | `1398` vs `1416 us/L`, PPL `2.4325->2.4414` | Negligible gain (`-0.5 ms` total) with FP accumulation drift | Not worth PPL drift |

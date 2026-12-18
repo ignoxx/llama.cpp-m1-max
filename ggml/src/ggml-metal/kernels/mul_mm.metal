@@ -366,10 +366,13 @@ kernel void kernel_mul_mm_id_map0(
 
         tpe_u32[0] = tile;
 
-        // indirect dispatch args for kernel_mul_mm_id (16-byte aligned at zero_ind + 4)
-        zero_ind[4] = tile;
-        zero_ind[5] = (uint32_t) args.grid_y;
-        zero_ind[6] = 1u;
+        // indirect dispatch args for kernel_mul_mm_id (16-byte aligned at zero_ind + 4 and + 8 for down_exps)
+        zero_ind[4]  = tile;
+        zero_ind[5]  = (uint32_t) args.grid_y;
+        zero_ind[6]  = 1u;
+        zero_ind[8]  = tile;
+        zero_ind[9]  = (uint32_t) args.grid_y2;
+        zero_ind[10] = 1u;
     }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
