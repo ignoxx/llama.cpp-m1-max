@@ -5807,9 +5807,11 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
         // K/V tile; the per-element bias work does not get cheaper, M1 Max), else the default
         const bool kv_f16 = kv_type == GGML_TYPE_F16 && (dequant_kv || op->src[2]->type == GGML_TYPE_F16);
 
-        // steel kernel (kernel_flash_attn_ext_steel): one simdgroup per 8 query rows, Q/O in registers, 32 queries per
-        // threadgroup; f16 KV with 128-wide heads, no ALiBi/softcap/kv padding, indexed bias only in positions mode
-        const bool use_steel = kv_f16 && ne00 == 128 && ne20 == 128 && !has_bias && !has_scap &&
+        // steel kernel (kernel_flash_attn_ext_steel): one simdgroup per 8 query rows, Q/O in registers, 64 queries per
+        // threadgroup; f16 KV with 128- or 256-wide heads, no ALiBi/softcap/kv padding, indexed bias only in positions mode
+        const bool steel_dim_ok = (ne00 == 128 && ne20 == 128) ||
+            (ne00 == 256 && ne20 == 256 && !getenv("GGML_FA_STEEL_DK256_DISABLE"));
+        const bool use_steel = kv_f16 && steel_dim_ok && !has_bias && !has_scap &&
             (!has_indexed_bias || bias_n_keys < 0) && ne11_attn % OP_FLASH_ATTN_EXT_NCPSG == 0 && !getenv("GGML_FA_STEEL_DISABLE");
 
         const int steel_nsg = 8; // keep in sync with FA_STEEL_NSG (fa_f16.metal)
@@ -5921,9 +5923,9 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             nsg = 4;
         }
 
-        // steel: K^T tile [128][KB + 8] + V tile [KB][128 + 8] (halfs), also holds the Q staging - keep KB in sync with FA_STEEL_KB
+        // steel: K^T tile [DK][KB + 2] + V tile [KB][DV + 4] (halfs), also holds Q staging (4 simdgroups at a time)
         const int steel_kb = 16;
-        const size_t smem = use_steel ? std::max<size_t>(GGML_PAD((ne00*(steel_kb + 2) + steel_kb*(ne20 + 4))*sizeof(ggml_fp16_t), 16), nqptg*ne00*sizeof(ggml_fp16_t)) : fa_smem(nsg);
+        const size_t smem = use_steel ? std::max<size_t>(GGML_PAD((ne00*(steel_kb + 2) + steel_kb*(ne20 + 4))*sizeof(ggml_fp16_t), 16), std::min(steel_nsg, 4)*8*ne00*sizeof(ggml_fp16_t)) : fa_smem(nsg);
 
         const int32_t ns10 = nb11_attn/nb10_attn;
         const int32_t ns20 = nb21_attn/nb20_attn;

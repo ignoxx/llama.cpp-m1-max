@@ -125,30 +125,34 @@ kernel void kernel_flash_attn_ext_steel(
     device const half * pk = (device const half *) (k + ikv2*args.nb12 + ikv3*args.nb13);
     device const half * pv = (device const half *) (v + ikv2*args.nb22 + ikv3*args.nb23);
 
-    // Q -> registers, pre-scaled into the log2 domain (staged through shared memory)
+    // Q -> registers, pre-scaled into the log2 domain (staged through shared memory, 4 simdgroups at a time to cap shmem)
     simdgroup_half8x8 mq[DK8];
     {
-        threadgroup half * sq = shmem_f16 + sgitg*8*DK;
+        for (short pass = 0; pass < NSG; pass += 4) {
+            if (sgitg >= pass && sgitg < pass + 4) {
+                threadgroup half * sq = shmem_f16 + (sgitg - pass)*8*DK;
 
-        device const char * q0 = q + iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
-        const float qs = args.scale*LOG2E;
+                device const char * q0 = q + iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+                const float qs = args.scale*LOG2E;
 
-        for (short j = 0; j < 8; ++j) {
-            device const float4 * q4 = (device const float4 *) (q0 + j*args.nb01);
-            const bool ok = iq1 + j < args.ne01;
+                for (short j = 0; j < 8; ++j) {
+                    device const float4 * q4 = (device const float4 *) (q0 + j*args.nb01);
+                    const bool ok = iq1 + j < args.ne01;
 
-            for (short i = tiisg; i < DK/4; i += N_SIMDWIDTH) {
-                ((threadgroup half4 *) sq)[j*(DK/4) + i] = ok ? (half4) (q4[i]*qs) : half4(0.0h);
+                    for (short i = tiisg; i < DK/4; i += N_SIMDWIDTH) {
+                        ((threadgroup half4 *) sq)[j*(DK/4) + i] = ok ? (half4) (q4[i]*qs) : half4(0.0h);
+                    }
+                }
+
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+
+                FOR_UNROLL (short d = 0; d < DK8; ++d) {
+                    simdgroup_load(mq[d], sq + 8*d, DK);
+                }
             }
+
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        FOR_UNROLL (short d = 0; d < DK8; ++d) {
-            simdgroup_load(mq[d], sq + 8*d, DK);
-        }
-
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     simdgroup_float8x8 mo[DV8];
@@ -342,3 +346,4 @@ kernel void kernel_flash_attn_ext_steel(
 #endif
 
 template [[host_name("kernel_flash_attn_ext_f16_dk128_dv128_steel")]] kernel decltype(kernel_flash_attn_ext_steel<128, 128, 64, FA_STEEL_KB>) kernel_flash_attn_ext_steel<128, 128, 64, FA_STEEL_KB>;
+template [[host_name("kernel_flash_attn_ext_f16_dk256_dv256_steel")]] kernel decltype(kernel_flash_attn_ext_steel<256, 256, 64, FA_STEEL_KB>) kernel_flash_attn_ext_steel<256, 256, 64, FA_STEEL_KB>;
