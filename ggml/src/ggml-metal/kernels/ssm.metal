@@ -1175,7 +1175,18 @@ kernel void kernel_lm_head_screen_q8_0(
             dst_tok[r] = -1e9f;
             device const uint32_t * tile_base = (device const uint32_t *) (sign + (uint64_t)t * args.nb21);
             uint acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-            for (int b = 0; b < nb; ++b) {
+            int b = 0;
+            for (; b + 3 < nb; b += 4) {
+                const uint32_t x0 = ~(tile_base[(b + 0) * 32 + tiisg] ^ h_sgn[b + 0]);
+                const uint32_t x1 = ~(tile_base[(b + 1) * 32 + tiisg] ^ h_sgn[b + 1]);
+                const uint32_t x2 = ~(tile_base[(b + 2) * 32 + tiisg] ^ h_sgn[b + 2]);
+                const uint32_t x3 = ~(tile_base[(b + 3) * 32 + tiisg] ^ h_sgn[b + 3]);
+                acc0 += popcount(x0 & h_b0[b + 0]) + popcount(x1 & h_b0[b + 1]) + popcount(x2 & h_b0[b + 2]) + popcount(x3 & h_b0[b + 3]);
+                acc1 += popcount(x0 & h_b1[b + 0]) + popcount(x1 & h_b1[b + 1]) + popcount(x2 & h_b1[b + 2]) + popcount(x3 & h_b1[b + 3]);
+                acc2 += popcount(x0 & h_b2[b + 0]) + popcount(x1 & h_b2[b + 1]) + popcount(x2 & h_b2[b + 2]) + popcount(x3 & h_b2[b + 3]);
+                acc3 += popcount(x0 & h_b3[b + 0]) + popcount(x1 & h_b3[b + 1]) + popcount(x2 & h_b3[b + 2]) + popcount(x3 & h_b3[b + 3]);
+            }
+            for (; b < nb; ++b) {
                 const uint32_t x = ~(tile_base[b * 32 + tiisg] ^ h_sgn[b]);
                 acc0 += popcount(x & h_b0[b]);
                 acc1 += popcount(x & h_b1[b]);
@@ -1337,7 +1348,18 @@ kernel void kernel_lm_head_screen_q6_K(
             dst_tok[r] = -1e9f;
             device const uint32_t * tile_base = (device const uint32_t *) (sign + (uint64_t)t * args.nb21);
             uint acc0 = 0, acc1 = 0, acc2 = 0, acc3 = 0;
-            for (int b = 0; b < nb; ++b) {
+            int b = 0;
+            for (; b + 3 < nb; b += 4) {
+                const uint32_t x0 = ~(tile_base[(b + 0) * 32 + tiisg] ^ h_sgn[b + 0]);
+                const uint32_t x1 = ~(tile_base[(b + 1) * 32 + tiisg] ^ h_sgn[b + 1]);
+                const uint32_t x2 = ~(tile_base[(b + 2) * 32 + tiisg] ^ h_sgn[b + 2]);
+                const uint32_t x3 = ~(tile_base[(b + 3) * 32 + tiisg] ^ h_sgn[b + 3]);
+                acc0 += popcount(x0 & h_b0[b + 0]) + popcount(x1 & h_b0[b + 1]) + popcount(x2 & h_b0[b + 2]) + popcount(x3 & h_b0[b + 3]);
+                acc1 += popcount(x0 & h_b1[b + 0]) + popcount(x1 & h_b1[b + 1]) + popcount(x2 & h_b1[b + 2]) + popcount(x3 & h_b1[b + 3]);
+                acc2 += popcount(x0 & h_b2[b + 0]) + popcount(x1 & h_b2[b + 1]) + popcount(x2 & h_b2[b + 2]) + popcount(x3 & h_b2[b + 3]);
+                acc3 += popcount(x0 & h_b3[b + 0]) + popcount(x1 & h_b3[b + 1]) + popcount(x2 & h_b3[b + 2]) + popcount(x3 & h_b3[b + 3]);
+            }
+            for (; b < nb; ++b) {
                 const uint32_t x = ~(tile_base[b * 32 + tiisg] ^ h_sgn[b]);
                 acc0 += popcount(x & h_b0[b]);
                 acc1 += popcount(x & h_b1[b]);
