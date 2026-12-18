@@ -4879,6 +4879,13 @@ static int ggml_metal_op_flash_attn_ext_n_kv_max_sparse(const ggml_tensor * op) 
         return 0;
     }
 
+    // during prefill, the dense simdgroup MMA kernel is ~10x faster per KV entry than the sparse
+    // vec kernel; only use the sparse vec path when the cache is actually much larger than n_kv_max
+    static const bool fa_sparse_force = getenv("GGML_FA_SPARSE_FORCE") != nullptr;
+    if (!fa_sparse_force && !ggml_metal_op_flash_attn_ext_use_vec(op) && op->src[1]->ne[1] <= (int64_t) n_kv_max * 4) {
+        return 0;
+    }
+
     // vec kernel instantiations exist for these (type, dk, dv) combinations only
     const int64_t dk = op->src[1]->ne[0];
     const int64_t dv = op->src[2]->ne[0];
