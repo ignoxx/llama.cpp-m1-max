@@ -138,7 +138,8 @@ struct lora_merge_ctx {
             int n_threads) : base_model(base_fname, 0), n_threads(n_threads), fout(outfile, std::ios::binary) {
         fout.exceptions(std::ofstream::failbit); // fail fast on write errors
 
-        if (gguf_find_key(base_model.ctx_gguf, LLM_KV_SPLIT_COUNT) >= 0) {
+        const int split_count_id = gguf_find_key(base_model.ctx_gguf, LLM_KV_SPLIT_COUNT);
+        if (split_count_id >= 0 && gguf_get_val_u16(base_model.ctx_gguf, split_count_id) > 1) {
             throw std::runtime_error("split model is not yet supported");
         }
 
@@ -180,6 +181,12 @@ struct lora_merge_ctx {
     }
 
     ggml_type get_out_tensor_type(struct ggml_tensor * t) {
+        if (getenv("LLAMA_EXPORT_LORA_KEEP_QUANT") != nullptr &&
+                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q8_0 ||
+                 t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K ||
+                 t->type == GGML_TYPE_Q4_0)) {
+            return t->type;
+        }
         if (t->type == GGML_TYPE_F32) {
             return GGML_TYPE_F32;
         } else if (t->type == GGML_TYPE_BF16) {
@@ -192,8 +199,10 @@ struct lora_merge_ctx {
     void run_merge() {
         // prepare metadata
         gguf_set_kv(ctx_out, base_model.ctx_gguf);
-        // output is forced to f16 for now
-        gguf_set_val_u32(ctx_out, "general.file_type", LLAMA_FTYPE_MOSTLY_F16);
+        // output is forced to f16 for now unless keeping base quant types
+        if (getenv("LLAMA_EXPORT_LORA_KEEP_QUANT") == nullptr) {
+            gguf_set_val_u32(ctx_out, "general.file_type", LLAMA_FTYPE_MOSTLY_F16);
+        }
 
         // check if all lora adapters have the same tensors
         // TODO: remove this when we can support merging subset of adapters. Ref: https://github.com/ggml-org/llama.cpp/pull/8607#discussion_r1686027777
@@ -372,7 +381,9 @@ struct lora_merge_ctx {
                 printf("%s :   + merging from adapter[%zu] type=%s\n", __func__, i, ggml_type_name(inp_a[i]->type));
                 printf("%s :     input_scale=%f calculated_scale=%f rank=%d\n", __func__, adapters[i]->scale, scale, (int) inp_b[i]->ne[0]);
             }
-            cur = ggml_cast(ctx0, cur, out->type);
+            if (!ggml_is_quantized(out->type)) {
+                cur = ggml_cast(ctx0, cur, out->type);
+            }
             printf("%s :   + output type is %s\n", __func__, ggml_type_name(out->type));
             ggml_build_forward_expand(gf, cur);
             ggml_free(ctx0);
@@ -388,13 +399,30 @@ struct lora_merge_ctx {
         // write data to output file
         {
             auto * result = ggml_graph_node(gf, -1);
-            size_t len = ggml_nbytes(result);
-            if (read_buf.size() < len) {
-                read_buf.resize(len);
+            if (ggml_is_quantized(out->type)) {
+                const size_t f32_len = ggml_nbytes(result);
+                if (read_buf.size() < f32_len) {
+                    read_buf.resize(f32_len);
+                }
+                ggml_backend_tensor_get(result, read_buf.data(), 0, f32_len);
+
+                const size_t q_len = ggml_nbytes(out);
+                std::vector<uint8_t> q_buf(q_len);
+                const size_t written = ggml_quantize_chunk(
+                        out->type, (const float *) read_buf.data(), q_buf.data(),
+                        0, ggml_nrows(out), out->ne[0], nullptr);
+                GGML_ASSERT(written == q_len);
+                fout.write((const char *) q_buf.data(), q_len);
+                zeros(fout, GGML_PAD(q_len, GGUF_DEFAULT_ALIGNMENT) - q_len);
+            } else {
+                size_t len = ggml_nbytes(result);
+                if (read_buf.size() < len) {
+                    read_buf.resize(len);
+                }
+                ggml_backend_tensor_get(result, read_buf.data(), 0, len);
+                fout.write((char* )read_buf.data(), len);
+                zeros(fout, GGML_PAD(len, GGUF_DEFAULT_ALIGNMENT) - len);
             }
-            ggml_backend_tensor_get(result, read_buf.data(), 0, len);
-            fout.write((char* )read_buf.data(), len);
-            zeros(fout, GGML_PAD(len, GGUF_DEFAULT_ALIGNMENT) - len);
         }
 
         ggml_free(ctx);
