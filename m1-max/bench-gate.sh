@@ -30,9 +30,9 @@ run_inkling() {
 }
 
 run_qwen4() {
-  local m="$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-IQ4_XS-00001-of-00002.gguf"
+  local m="$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf"
   [[ -f "$m" ]] || { echo "[skip] qwen4 not found at $m"; return 0; }
-  echo "=== Swift-Qwen4-35B-A3B (IQ4_XS, q8_0 KV) ==="
+  echo "=== Swift-Qwen4-35B-A3B (Q4_0-exps Heretic, q8_0 KV) ==="
   "$BENCH" -m "$m" -p 512 -n 64 -r 3 -fa 1 -ctk q8_0 -ctv q8_0
   if [[ -x "$PPL" ]]; then
     "$PPL" -m "$m" -f "$REPO_ROOT/README.md" -c 512 --chunks 2 -fa on -ctk q8_0 -ctv q8_0 2>&1 | grep -E "Final estimate|\[1\]"
