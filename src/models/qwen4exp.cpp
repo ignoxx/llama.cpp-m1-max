@@ -1287,15 +1287,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
 
     ggml_tensor * beta  = nullptr;
     ggml_tensor * alpha = nullptr;
+    ggml_tensor * gate = nullptr;
+    static const bool gdn_gb_disable = getenv("LLAMA_GDN_GATE_BETA_DISABLE") && atoi(getenv("LLAMA_GDN_GATE_BETA_DISABLE")) != 0;
     if (model.layers[il].ssm_beta_alpha_cat) {
         // beta and alpha read the same input: one matmul, then the beta rows and the alpha rows
         ggml_tensor * ba = build_lora_mm(model.layers[il].ssm_beta_alpha_cat, cur);
         cb(ba, "beta_alpha", il);
 
-        beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
-                ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
-        alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
-                ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
+        if (!gdn_gb_disable && ba->type == GGML_TYPE_F32 && ggml_is_contiguous(ba) &&
+                model.layers[il].ssm_dt->type == GGML_TYPE_F32 && model.layers[il].ssm_a->type == GGML_TYPE_F32) {
+            ggml_tensor * bg = ggml_gdn_gate_beta(ctx0, ba, model.layers[il].ssm_dt, model.layers[il].ssm_a);
+            cb(bg, "gdn_gate_beta", il);
+            beta = ggml_view_4d(ctx0, bg, 1, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_element_size(bg), bg->nb[1], bg->nb[1] * n_seq_tokens, 0);
+            gate = ggml_view_4d(ctx0, bg, 1, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_element_size(bg), bg->nb[1], bg->nb[1] * n_seq_tokens, bg->nb[2]);
+        } else {
+            beta  = ggml_view_4d(ctx0, ba, 1, num_v_heads, n_seq_tokens, n_seqs,
+                    ggml_element_size(ba), ba->nb[1], ba->nb[1] * n_seq_tokens, 0);
+            alpha = ggml_view_3d(ctx0, ba, num_v_heads, n_seq_tokens, n_seqs,
+                    ba->nb[1], ba->nb[1] * n_seq_tokens, ggml_row_size(ba->type, num_v_heads));
+        }
     } else {
         beta = build_lora_mm(model.layers[il].ssm_beta, cur);
         beta = ggml_reshape_4d(ctx0, beta, 1, num_v_heads, n_seq_tokens, n_seqs);
@@ -1303,20 +1315,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
         alpha = build_lora_mm(model.layers[il].ssm_alpha, cur);
         alpha = ggml_reshape_3d(ctx0, alpha, num_v_heads, n_seq_tokens, n_seqs);
     }
-    cb(beta, "beta", il);
-    cb(alpha, "alpha", il);
+    if (!gate) {
+        cb(beta, "beta", il);
+        cb(alpha, "alpha", il);
 
-    beta = ggml_sigmoid(ctx0, beta);
-    cb(beta, "beta_sigmoid", il);
+        beta = ggml_sigmoid(ctx0, beta);
+        cb(beta, "beta_sigmoid", il);
 
-    ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
-    ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
-    cb(alpha_softplus, "a_softplus", il);
+        ggml_tensor * alpha_biased   = ggml_add(ctx0, alpha, model.layers[il].ssm_dt);
+        ggml_tensor * alpha_softplus = ggml_softplus(ctx0, alpha_biased);
+        cb(alpha_softplus, "a_softplus", il);
 
-    ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
-    cb(gate, "gate", il);
+        gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
+        cb(gate, "gate", il);
 
-    gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+        gate = ggml_reshape_4d(ctx0, gate, 1, num_v_heads, n_seq_tokens, n_seqs);
+    }
 
     ggml_tensor * conv_states_all = mctx_cur->get_r_l(il);
     ggml_tensor * ssm_states_all  = mctx_cur->get_s_l(il);

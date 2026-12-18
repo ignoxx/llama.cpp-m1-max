@@ -1486,6 +1486,52 @@ kernel void kernel_dflash2_conv_f16(
     kernel_dflash2_conv_impl<half>(args, hidden, dynamic, base, dst, tgpig, tiitg, ntg3);
 }
 
+// Gated DeltaNet fused beta=sigmoid(ba[0..H-1]) + gate=softplus(ba[H..2H-1] + dt) * a
+kernel void kernel_gdn_gate_beta_f32(
+        constant ggml_metal_kargs_gdn_gate_beta & args,
+        device const float * ba,
+        device const float * dt,
+        device const float * a,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int h   = (int) (tgpig.x * ntg3.x + tiitg);
+    const int tok = (int) tgpig.y;
+    const int H   = args.n_heads;
+    if (h >= H || tok >= args.n_tokens) {
+        return;
+    }
+
+    const int row = tok * (2 * H);
+    const float b  = ba[row + h];
+    const float ab = ba[row + H + h] + dt[h];
+
+    const int plane = args.n_tokens * H;
+    dst[tok * H + h] = 1.0f / (1.0f + exp(-b));
+    float sp;
+    if (ab > 20.0f) {
+        sp = ab;
+    } else {
+        const float ex = precise::exp(ab);
+        if (ex <= 1.0f) {
+            const float y  = ex / (2.0f + ex);
+            const float y2 = y * y;
+            float p = 1.0f / 13.0f;
+            p = p * y2 + 1.0f / 11.0f;
+            p = p * y2 + 1.0f / 9.0f;
+            p = p * y2 + 1.0f / 7.0f;
+            p = p * y2 + 1.0f / 5.0f;
+            p = p * y2 + 1.0f / 3.0f;
+            p = p * y2 + 1.0f;
+            sp = 2.0f * y * p;
+        } else {
+            sp = precise::log(1.0f + ex);
+        }
+    }
+    dst[plane + tok * H + h] = sp * a[h];
+}
+
 // ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
 // tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
 kernel void kernel_rms_norm_pair_mm_f16(

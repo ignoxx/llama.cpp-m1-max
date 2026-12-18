@@ -1170,6 +1170,11 @@ typedef struct {
 } ggml_metal_kargs_dflash2_conv;
 
 typedef struct {
+    int32_t  n_heads;
+    int32_t  n_tokens;
+} ggml_metal_kargs_gdn_gate_beta;
+
+typedef struct {
     int32_t  n;          // taps
     int32_t  d_inner;
     uint64_t nb_p1;      // past strides

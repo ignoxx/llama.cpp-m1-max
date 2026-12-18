@@ -447,6 +447,7 @@ extern "C" {
         GGML_OP_ANE_WAIT,
         GGML_OP_RMS_NORM_PAIR,
         GGML_OP_DFLASH2_CONV,
+        GGML_OP_GDN_GATE_BETA,
 
         GGML_OP_COUNT,
     };
@@ -2533,6 +2534,14 @@ extern "C" {
             int32_t               group_size,
             int32_t               block_size,
             int32_t               side);
+
+    // Gated DeltaNet fused beta=sigmoid(ba[0..H-1]) and gate=softplus(ba[H..2H-1] + dt) * a
+    // ba [2*H, T], dt [H], a [H] -> [2*H, T]
+    GGML_API struct ggml_tensor * ggml_gdn_gate_beta(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * ba,
+            struct ggml_tensor  * dt,
+            struct ggml_tensor  * a);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]

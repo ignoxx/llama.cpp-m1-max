@@ -1131,9 +1131,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ANE_WAIT",
     "RMS_NORM_PAIR",
     "DFLASH2_CONV",
+    "GDN_GATE_BETA",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1261,9 +1262,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ane_wait(x)",
     "rms_norm_pair(x)",
     "dflash2_conv(x)",
+    "gdn_gate_beta(x)",
 };
 
-static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
+static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6180,6 +6182,27 @@ struct ggml_tensor * ggml_dflash2_conv(
     result->src[0] = hidden;
     result->src[1] = dynamic;
     result->src[2] = base;
+
+    return result;
+}
+
+// ggml_gdn_gate_beta
+
+struct ggml_tensor * ggml_gdn_gate_beta(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * ba,
+        struct ggml_tensor  * dt,
+        struct ggml_tensor  * a) {
+    GGML_ASSERT(ba->type == GGML_TYPE_F32 && dt->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(ba) && ggml_is_contiguous(dt) && ggml_is_contiguous(a));
+    GGML_ASSERT(ba->ne[0] == 2 * dt->ne[0] && dt->ne[0] == a->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, dt->ne[0], ba->ne[1], 2);
+
+    result->op     = GGML_OP_GDN_GATE_BETA;
+    result->src[0] = ba;
+    result->src[1] = dt;
+    result->src[2] = a;
 
     return result;
 }
