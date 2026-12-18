@@ -273,10 +273,16 @@ kernel void kernel_mul_mm_id_map0(
         device  const char * src2,
         device        char * htpe,
         device        char * hids,
+        device        uint * zero_ind,
         threadgroup   char * shmem [[threadgroup(0)]],
         ushort tpitg[[thread_position_in_threadgroup]],
         ushort   ntg[[threads_per_threadgroup]]) {
     const short ide = tpitg; // expert id
+
+    threadgroup uint32_t has_skip;
+    if (tpitg == 0) {
+        has_skip = 0;
+    }
 
     // per expert: entry count (pass 1), replaced by the base offset of the slice (pass 2)
     threadgroup uint32_t * cnt = (threadgroup uint32_t *) (shmem);
@@ -288,6 +294,7 @@ kernel void kernel_mul_mm_id_map0(
     // pass 1: count the entries of this expert - every occurrence of this expert within the
     // ids is an entry (duplicate ids produce multiple entries for the same token)
     uint32_t n_all = 0;
+    uint32_t local_skip = 0;
 
     for (int i21 = 0; i21 < args.ne21; i21 += ntg) { // n_tokens
         if (i21 + tpitg < args.ne21) {
@@ -296,6 +303,9 @@ kernel void kernel_mul_mm_id_map0(
             // 0xFFFF marks a skipped slot, it never matches an expert since ne02 fits in a threadgroup
             FOR_UNROLL (short i20 = 0; i20 < ne20; i20++) {
                 const int32_t id = src2_i32[i20];
+                if (id == -1) {
+                    local_skip = 1;
+                }
                 sids[tpitg*ne20 + i20] = id == -1 ? 0xFFFF : (uint16_t) id;
             }
         }
@@ -318,6 +328,9 @@ kernel void kernel_mul_mm_id_map0(
     }
 
     cnt[ide] = n_all;
+    if (local_skip) {
+        has_skip = 1;
+    }
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -325,6 +338,9 @@ kernel void kernel_mul_mm_id_map0(
     // every slice is padded by one entry for the uniform dummy store of pass 2 - and emit the
     // entry tile descriptors of kernel_mul_mm_id: (expert, first entry, valid rows) per tile
     if (tpitg == 0) {
+        zero_ind[0] = has_skip ? (uint32_t) args.ne20 : 0u;
+        zero_ind[1] = (uint32_t) args.ne21;
+        zero_ind[2] = 1u;
         constexpr uint32_t NTILE = 32; // must match NR1 of kernel_mul_mm_id
 
         uint32_t base = 0;
