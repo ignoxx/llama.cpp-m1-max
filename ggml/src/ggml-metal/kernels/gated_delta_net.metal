@@ -251,6 +251,110 @@ template [[host_name("kernel_gated_delta_net_f32_1")]] kernel kernel_gated_delta
 template [[host_name("kernel_gated_delta_net_f32_2")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<2>;
 template [[host_name("kernel_gated_delta_net_f32_4")]] kernel kernel_gated_delta_net_t kernel_gated_delta_net_impl<4>;
 
+// Prefill-optimized GDN kernel for S_v=128, G=1, no replay: each simdgroup owns R=4 consecutive
+// rows of S_v, amortizing q/k/g/b loads and exp(g) across 4 rows and coalescing float4 stores.
+kernel void kernel_gated_delta_net_f32_4_r4(
+        constant ggml_metal_kargs_gated_delta_net & args,
+        device const char * q,
+        device const char * k,
+        device const char * v,
+        device const char * g,
+        device const char * b,
+        device const char * s,
+        device       char * dst,
+        device       char * dst_fuse,
+        device const char * pk,
+        device const char * pv,
+        device const char * pgb,
+        device const char * n_rep,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    (void) pk; (void) pv; (void) pgb; (void) n_rep; (void) ntg;
+    constexpr short S_v = 128;
+    constexpr short NSG = 4;
+    constexpr short R   = 4;
+    const short K = FC_gated_delta_net_K;
+
+    const uint tx = tpitg.x;
+    const uint ty = tpitg.y;
+
+    const uint i23 = tgpig.z;
+    const uint i21 = tgpig.y;
+    const uint i20_base = (tgpig.x*NSG + ty)*R;
+
+    const uint i01 = i21 % args.ne01;
+    const uint i11 = i21 % args.ne11;
+
+    const float scale = 1.0f / sqrt((float) S_v);
+
+    const uint state_base = (i23*args.ne21 + i21)*S_v*S_v + i20_base*S_v;
+    device const float * s_ptr = (device const float *) (s) + state_base;
+
+    float4 ls[R];
+    FOR_UNROLL (short r = 0; r < R; ++r) {
+        ls[r] = ((device const float4 *) (s_ptr + r*S_v))[tx];
+    }
+
+    device float * dst_attn = (device float *) (dst) + (i23*args.ne22*args.ne21 + i21)*S_v + i20_base;
+
+    device const float * q_ptr = (device const float *) (q + i23*args.nb03 + i01*args.nb01);
+    device const float * k_ptr = (device const float *) (k + i23*args.nb13 + i11*args.nb11);
+    device const float * v_ptr = (device const float *) (v + i23*args.nb23 + i21*args.nb21);
+    device const float * b_ptr = (device const float *) (b) + (i23*args.ne22*args.ne21 + i21);
+    device const float * g_ptr = (device const float *) (g) + (i23*args.ne22*args.ne21 + i21);
+
+    const uint attn_size = args.ne22 * args.ne21 * S_v * args.ne23;
+    const uint state_size_per_snap = S_v * S_v * args.ne21 * args.ne23;
+    const bool fused = args.nb_out > 0;
+    device float * state_out = fused ? (device float *) dst_fuse : (device float *) dst + attn_size;
+    const uint slot_stride = fused ? (uint) args.nb_out : state_size_per_snap;
+
+    for (short t = 0; t < args.ne22; ++t) {
+        const float4 k4   = ((device const float4 *) k_ptr)[tx];
+        const float4 q4   = ((device const float4 *) q_ptr)[tx];
+        const float  gexp = exp(g_ptr[0]);
+        const float  beta = b_ptr[0];
+        const float4 v4   = *(device const float4 *) (v_ptr + i20_base);
+
+        float4 y4;
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            ls[r] *= gexp;
+            const float s_k = simd_sum(dot(ls[r], k4));
+            const float d   = (v4[r] - s_k)*beta;
+            ls[r] += k4 * d;
+            y4[r] = simd_sum(dot(ls[r], q4))*scale;
+        }
+
+        if (tx == 0) {
+            *(device float4 *) (dst_attn + t*args.ne21*S_v) = y4;
+        }
+
+        q_ptr += args.ns02;
+        k_ptr += args.ns12;
+        v_ptr += args.ns22;
+        b_ptr += args.ne21;
+        g_ptr += args.ne21;
+
+        if (K > 1) {
+            const int target_slot = (int) args.ne22 - 1 - (int) t;
+            if (target_slot >= 0 && target_slot < (int) K) {
+                device float * dst_state = state_out + (uint) target_slot * slot_stride + state_base;
+                FOR_UNROLL (short r = 0; r < R; ++r) {
+                    ((device float4 *) (dst_state + r*S_v))[tx] = ls[r];
+                }
+            }
+        }
+    }
+
+    if (K == 1) {
+        device float * dst_state = state_out + state_base;
+        FOR_UNROLL (short r = 0; r < R; ++r) {
+            ((device float4 *) (dst_state + r*S_v))[tx] = ls[r];
+        }
+    }
+}
+
 #else
 // a simplified version of the above
 // no performance improvement, so keep the above version for now
