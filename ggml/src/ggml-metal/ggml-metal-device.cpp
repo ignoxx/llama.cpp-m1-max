@@ -2831,15 +2831,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_one(ggml_met
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul_add(ggml_metal_library_t lib) {
-    const char * base = "kernel_sigmoid_mul_add_f32_4";
-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, base);
-    if (!res.pipeline) {
-        res = ggml_metal_library_compile_pipeline(lib, base, base, nullptr);
-    }
-    return res;
-}
-
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bin_sigmoid_mul(
         ggml_metal_library_t lib, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     char base[256];

@@ -915,58 +915,6 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 };
 
 // UNARY (sigmoid) + MUL: other * sigmoid(gate), same-shape F32 contiguous rows
-static bool ggml_metal_fusion_check_unary_sigmoid_mul_add(
-        const ggml_metal_fusion       * fusion,
-        const ggml_tensor * const     * nodes,
-        const ggml_cgraph             * gf,
-        const int                     * node_idxs,
-              int                       idx,
-              ggml_metal_fusion_mode    mode) {
-    GGML_UNUSED(fusion);
-    GGML_UNUSED(gf);
-    GGML_UNUSED(node_idxs);
-    GGML_UNUSED(idx);
-    GGML_UNUSED(mode);
-
-    const ggml_tensor * un  = nodes[0];
-    const ggml_tensor * mul = nodes[1];
-    const ggml_tensor * add = nodes[2];
-
-    if (un->op != GGML_OP_UNARY || ggml_get_unary_op(un) != GGML_UNARY_OP_SIGMOID || un->src[1]) {
-        return false;
-    }
-
-    const ggml_tensor * gate  = un->src[0];
-    const ggml_tensor * other = (mul->src[0] == un) ? mul->src[1] : (mul->src[1] == un ? mul->src[0] : nullptr);
-    const ggml_tensor * res   = (add->src[0] == mul) ? add->src[1] : (add->src[1] == mul ? add->src[0] : nullptr);
-
-    if (!other || !res || other == un || res == mul) {
-        return false;
-    }
-
-    if (add->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
-        other->type != GGML_TYPE_F32 || gate->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32) {
-        return false;
-    }
-
-    if (!ggml_are_same_shape(other, mul) || !ggml_are_same_shape(other, add) || !ggml_are_same_shape(other, res)) {
-        return false;
-    }
-
-    if (other->ne[0] % 4 != 0 || !ggml_is_contiguous(other) || !ggml_is_contiguous(gate) ||
-        !ggml_is_contiguous(res) || !ggml_is_contiguous(add)) {
-        return false;
-    }
-
-    const bool same_shape = ggml_are_same_shape(gate, other);
-    const bool scalar_row = (gate->ne[0] == 1 && ggml_nrows(gate) == ggml_nrows(other));
-    if (!same_shape && !scalar_row) {
-        return false;
-    }
-
-    return true;
-}
-
 static bool ggml_metal_fusion_check_unary_sigmoid_mul(
         const ggml_metal_fusion       * fusion,
         const ggml_tensor * const     * nodes,
@@ -1161,7 +1109,6 @@ static bool ggml_metal_fusion_check_moe_down_conv(
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_l2_norm_scale     = { GGML_OP_L2_NORM, GGML_OP_SCALE };
 static const std::vector<ggml_op> ops_mul_l2_norm_scale = { GGML_OP_MUL, GGML_OP_L2_NORM, GGML_OP_SCALE };
-static const std::vector<ggml_op> ops_unary_sigmoid_mul_add = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_unary_sigmoid_mul = { GGML_OP_UNARY, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_mul_mat_id_situ        = { GGML_OP_MUL_MAT_ID, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_moe_down_conv          = { GGML_OP_MUL_MAT_ID, GGML_OP_SSM_CONV_STEP };
@@ -1666,7 +1613,6 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_UNARY_SIGMOID_MUL_ADD, ops_unary_sigmoid_mul_add, {}, false, ggml_metal_fusion_check_unary_sigmoid_mul_add },
     { GGML_METAL_FUSION_UNARY_SIGMOID_MUL, ops_unary_sigmoid_mul, {}, false, ggml_metal_fusion_check_unary_sigmoid_mul },
 
     { GGML_METAL_FUSION_MUL_MAT_ID_SITU,       ops_mul_mat_id_situ,       {}, true,  ggml_metal_fusion_check_mul_mat_id_situ },
