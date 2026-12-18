@@ -365,3 +365,30 @@ template [[host_name("kernel_repeat_bf16")]] kernel kernel_repeat_t kernel_repea
 #endif
 template [[host_name("kernel_repeat_i32")]] kernel kernel_repeat_t kernel_repeat<int>;
 template [[host_name("kernel_repeat_i16")]] kernel kernel_repeat_t kernel_repeat<short>;
+
+// Fused SIGMOID(gate) * other + res (supports broadcast scalar gate [1, nrows] or elementwise gate [ne0, nrows]).
+[[host_name("kernel_sigmoid_mul_add_f32_4")]]
+kernel void kernel_sigmoid_mul_add_f32_4(
+        constant int32_t & ne0_4,
+        constant int32_t & gate_bcast,
+        device const float4 * src_other,
+        device const float  * src_gate,
+        device const float4 * src_res,
+        device       float4 * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int row = tgpig.y;
+    const int i   = tgpig.x * ntg.x + tpitg.x;
+    if (i >= ne0_4) {
+        return;
+    }
+    const int off = row * ne0_4 + i;
+    if (gate_bcast) {
+        const float s = 1.0f / (1.0f + exp(-src_gate[row]));
+        dst[off] = fma(src_other[off], s, src_res[off]);
+    } else {
+        const float4 gv = ((device const float4 *) src_gate)[off];
+        dst[off] = fma(src_other[off], 1.0f / (1.0f + exp(-gv)), src_res[off]);
+    }
+}
