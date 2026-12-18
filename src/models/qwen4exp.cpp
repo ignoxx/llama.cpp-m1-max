@@ -1439,6 +1439,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             ? q4m.router_f16.at(model.layers[il].ffn_gate_inp)
             : model.layers[il].ffn_gate_inp;
 
+    // opt-in prefill-only MoE top-k reduction (decode always keeps full n_expert_used)
+    static const int prefill_topk = []() {
+        const char * e = getenv("LLAMA_QWEN4_PREFILL_TOPK");
+        return e ? atoi(e) : 0;
+    }();
+    const int64_t n_exp_k = (prefill_topk > 0 && prefill_topk < n_expert_used && n_tokens >= 32)
+            ? prefill_topk : n_expert_used;
+
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             router_w,
@@ -1446,7 +1454,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             model.layers[il].ffn_gate_exps,
             model.layers[il].ffn_down_exps,
             nullptr,
-            n_expert, n_expert_used,
+            n_expert, n_exp_k,
             LLM_FFN_SILU, true,
             hparams.expert_weights_scale,
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
