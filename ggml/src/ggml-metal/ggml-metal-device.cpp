@@ -1610,12 +1610,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_situ(g
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu(ggml_metal_library_t lib, const ggml_tensor * op) {
     const ggml_type t = op->src[0]->type;
-    GGML_ASSERT(t == GGML_TYPE_Q4_K || t == GGML_TYPE_IQ4_XS);
+    GGML_ASSERT(t == GGML_TYPE_Q4_K || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q4_0);
 
-    const bool is_iq4_xs = (t == GGML_TYPE_IQ4_XS);
-    const int nsg = is_iq4_xs ? N_SG_IQ4_XS : N_SG_Q4_K;
-    const int nr0 = is_iq4_xs ? N_R0_IQ4_XS : N_R0_Q4_K;
-    const char * base = is_iq4_xs ? "kernel_mul_mv_id_swiglu_iq4_xs_f32" : "kernel_mul_mv_id_swiglu_q4_K_f32";
+    const int nsg = t == GGML_TYPE_Q4_0 ? N_SG_Q4_0 : t == GGML_TYPE_IQ4_XS ? N_SG_IQ4_XS : N_SG_Q4_K;
+    const int nr0 = t == GGML_TYPE_Q4_0 ? N_R0_Q4_0 : t == GGML_TYPE_IQ4_XS ? N_R0_IQ4_XS : N_R0_Q4_K;
+    const char * base = t == GGML_TYPE_Q4_0 ? "kernel_mul_mv_id_swiglu_q4_0_f32"
+                      : t == GGML_TYPE_IQ4_XS ? "kernel_mul_mv_id_swiglu_iq4_xs_f32"
+                      : "kernel_mul_mv_id_swiglu_q4_K_f32";
     char name[256];
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
@@ -1643,11 +1644,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_swiglu
 }
 
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_reduce(ggml_metal_library_t lib, const ggml_tensor * op) {
-    GGML_ASSERT(op->src[0]->type == GGML_TYPE_Q6_K || op->src[0]->type == GGML_TYPE_Q4_K);
+    const ggml_type t = op->src[0]->type;
+    GGML_ASSERT(t == GGML_TYPE_Q6_K || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q4_0);
 
-    const bool is_q4 = op->src[0]->type == GGML_TYPE_Q4_K;
-    const int nsg = is_q4 ? N_SG_Q4_K : N_SG_Q6_K;
-    const char * base = is_q4 ? "kernel_mul_mv_id_reduce_q4_K_f32" : "kernel_mul_mv_id_reduce_q6_K_f32";
+    const int nsg = t == GGML_TYPE_Q4_0 ? N_SG_Q4_0 : t == GGML_TYPE_Q4_K ? N_SG_Q4_K : N_SG_Q6_K;
+    const int nr0 = t == GGML_TYPE_Q4_0 ? N_R0_Q4_0 : t == GGML_TYPE_Q4_K ? N_R0_Q4_K : N_R0_Q6_K;
+    const char * base = t == GGML_TYPE_Q4_0 ? "kernel_mul_mv_id_reduce_q4_0_f32"
+                      : t == GGML_TYPE_Q4_K ? "kernel_mul_mv_id_reduce_q4_K_f32"
+                      : "kernel_mul_mv_id_reduce_q6_K_f32";
     char name[256];
     snprintf(name, 256, "%s_nsg=%d", base, nsg);
 
@@ -1666,7 +1670,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_reduce
         ggml_metal_cv_free(cv);
     }
 
-    res.nr0  = is_q4 ? N_R0_Q4_K : N_R0_Q6_K;
+    res.nr0  = nr0;
     res.nr1  = 1;
     res.nsg  = nsg;
     res.smem = 0;

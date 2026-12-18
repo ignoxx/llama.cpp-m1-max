@@ -1284,8 +1284,8 @@ static bool ggml_metal_fusion_check_mul_mat_id_reduce(
     const ggml_tensor * src1 = mm->src[1];
     const ggml_tensor * ids  = mm->src[2];
     if (!src0 || !src1 || !ids ||
-        (src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q4_K) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
-        src0->ne[3] != 1 || src1->ne[3] != 1 || src0->ne[0] % 256 != 0 ||
+        (src0->type != GGML_TYPE_Q6_K && src0->type != GGML_TYPE_Q4_K && src0->type != GGML_TYPE_Q4_0) || src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
+        src0->ne[3] != 1 || src1->ne[3] != 1 || src0->ne[0] % ggml_blck_size(src0->type) != 0 ||
         ggml_is_transposed(src0) || ggml_is_transposed(src1) || !ggml_is_contiguous(mm) ||
         ids->ne[1] > 8) {
         return false;
@@ -1369,7 +1369,7 @@ static bool ggml_metal_fusion_check_mul_mat_id_swiglu(
         return false;
     }
 
-    if (w0->type != w1->type || (w0->type != GGML_TYPE_Q4_K && w0->type != GGML_TYPE_IQ4_XS) ||
+    if (w0->type != w1->type || (w0->type != GGML_TYPE_Q4_K && w0->type != GGML_TYPE_IQ4_XS && w0->type != GGML_TYPE_Q4_0) ||
         src1->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 ||
         mm0->type != GGML_TYPE_F32 || mm1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
         return false;
