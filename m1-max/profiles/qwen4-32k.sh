@@ -5,6 +5,10 @@ DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8
 SLOTS="$HOME/.cache/qwen4-32k-slots"
 mkdir -p "$SLOTS"
 
+# Disable +3.08 GiB prefill_f16 Metal shadow weights so 32K KV + vision + DFlash-2 stay
+# cleanly under M1 Max's 24.96 GiB Metal working-set cap (zero swap).
+export LLAMA_M1_PREFILL_F16_DISABLE="${LLAMA_M1_PREFILL_F16_DISABLE:-1}"
+
 EXTRA_ARGS=(
   --fit off
   -c "${QWEN4_CONTEXT_WINDOW:-32768}" -np 1 -b 2048 -ub 512
