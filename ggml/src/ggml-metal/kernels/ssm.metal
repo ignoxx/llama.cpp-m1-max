@@ -1532,6 +1532,40 @@ kernel void kernel_gdn_gate_beta_f32(
     dst[plane + tok * H + h] = sp * a[h];
 }
 
+// Fused shared-expert gate + add: dst[c, tok] = a[c, tok] + b[c, tok] * sigmoid(g[tok])
+kernel void kernel_sigmoid_mul_add_f32(
+        constant ggml_metal_kargs_sigmoid_mul_add & args,
+        device const float * a,
+        device const float * b,
+        device const float * g,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    const int tok = (int) tgpig.y;
+    if (tok >= args.n_tokens) {
+        return;
+    }
+    const float s = 1.0f / (1.0f + exp(-g[tok]));
+    const int ne0 = args.ne0;
+    const int off = tok * ne0;
+
+    if ((ne0 & 3) == 0) {
+        const int iv = (int) (tgpig.x * ntg3.x + tiitg);
+        if (iv < (ne0 >> 2)) {
+            const device float4 * a4 = (const device float4 *) (a + off);
+            const device float4 * b4 = (const device float4 *) (b + off);
+            device       float4 * d4 = (      device float4 *) (dst + off);
+            d4[iv] = a4[iv] + b4[iv] * s;
+        }
+    } else {
+        const int i = (int) (tgpig.x * ntg3.x + tiitg);
+        if (i < ne0) {
+            dst[off + i] = a[off + i] + b[off + i] * s;
+        }
+    }
+}
+
 // ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
 // tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
 kernel void kernel_rms_norm_pair_mm_f16(

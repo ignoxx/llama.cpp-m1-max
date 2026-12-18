@@ -1528,14 +1528,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
         cb(shared_gate, "shared_expert_gate", il);
 
-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+        static const bool shexp_fuse_disable = getenv("LLAMA_SHEXP_FUSE_DISABLE") && atoi(getenv("LLAMA_SHEXP_FUSE_DISABLE")) != 0;
+        if (!shexp_fuse_disable && moe_out->type == GGML_TYPE_F32 && ffn_shexp->type == GGML_TYPE_F32 &&
+                shared_gate->type == GGML_TYPE_F32 && ggml_is_contiguous(moe_out) &&
+                ggml_is_contiguous(ffn_shexp) && ggml_is_contiguous(shared_gate) &&
+                shared_gate->ne[0] == 1 && shared_gate->ne[1] == moe_out->ne[1]) {
+            cur = ggml_sigmoid_mul_add(ctx0, moe_out, ffn_shexp, shared_gate);
+            cb(cur, "ffn_out", il);
+        } else {
+            shared_gate = ggml_sigmoid(ctx0, shared_gate);
+            cb(shared_gate, "shared_expert_gate_sigmoid", il);
 
-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
-        cb(ffn_shexp, "ffn_shexp_gated", il);
+            ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+            cb(ffn_shexp, "ffn_shexp_gated", il);
 
-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
-        cb(cur, "ffn_out", il);
+            cur = ggml_add(ctx0, moe_out, ffn_shexp);
+            cb(cur, "ffn_out", il);
+        }
     } else {
         cur = moe_out;
     }

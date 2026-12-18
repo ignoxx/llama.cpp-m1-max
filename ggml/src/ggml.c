@@ -1132,9 +1132,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "RMS_NORM_PAIR",
     "DFLASH2_CONV",
     "GDN_GATE_BETA",
+    "SIGMOID_MUL_ADD",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1263,9 +1264,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "rms_norm_pair(x)",
     "dflash2_conv(x)",
     "gdn_gate_beta(x)",
+    "sigmoid_mul_add(x)",
 };
 
-static_assert(GGML_OP_COUNT == 114, "GGML_OP_COUNT != 114");
+static_assert(GGML_OP_COUNT == 115, "GGML_OP_COUNT != 115");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6203,6 +6205,27 @@ struct ggml_tensor * ggml_gdn_gate_beta(
     result->src[0] = ba;
     result->src[1] = dt;
     result->src[2] = a;
+
+    return result;
+}
+
+// ggml_sigmoid_mul_add
+
+struct ggml_tensor * ggml_sigmoid_mul_add(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * b,
+        struct ggml_tensor  * g) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && b->type == GGML_TYPE_F32 && g->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(a) && ggml_is_contiguous(b) && ggml_is_contiguous(g));
+    GGML_ASSERT(a->ne[0] == b->ne[0] && a->ne[1] == b->ne[1] && g->ne[0] == 1 && g->ne[1] == a->ne[1]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, a->ne[0], a->ne[1]);
+
+    result->op     = GGML_OP_SIGMOID_MUL_ADD;
+    result->src[0] = a;
+    result->src[1] = b;
+    result->src[2] = g;
 
     return result;
 }

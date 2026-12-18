@@ -139,6 +139,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gate_mix 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair     (ggml_metal_library_t lib, bool has_mm);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv      (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate_beta     (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul_add   (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_screen    (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_attn_out_conv     (ggml_metal_library_t lib, enum ggml_type type);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_table    (ggml_metal_library_t lib, bool few_tokens);

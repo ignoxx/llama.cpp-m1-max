@@ -448,6 +448,7 @@ extern "C" {
         GGML_OP_RMS_NORM_PAIR,
         GGML_OP_DFLASH2_CONV,
         GGML_OP_GDN_GATE_BETA,
+        GGML_OP_SIGMOID_MUL_ADD,
 
         GGML_OP_COUNT,
     };
@@ -2542,6 +2543,14 @@ extern "C" {
             struct ggml_tensor  * ba,
             struct ggml_tensor  * dt,
             struct ggml_tensor  * a);
+
+    // Fused shared-expert gate + add: dst[c, t] = a[c, t] + b[c, t] * sigmoid(g[0, t])
+    // a [H, T], b [H, T], g [1, T] -> [H, T]
+    GGML_API struct ggml_tensor * ggml_sigmoid_mul_add(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * g);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]
