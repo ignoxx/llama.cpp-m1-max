@@ -3204,6 +3204,7 @@ struct llama_model_qwen4exp : public llama_model_base {
 
     std::unordered_map<const ggml_tensor *, ggml_tensor *> router_f16;
     std::unordered_map<const ggml_tensor *, ggml_tensor *> hc_norm_scaled;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> prefill_f16;
     std::vector<ggml_tensor *> shexp_gate_up;
 
     struct graph : public llm_build_delta_net_base {

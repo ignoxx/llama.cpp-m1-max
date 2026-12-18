@@ -362,9 +362,18 @@ void llama_model_qwen4exp::post_load_data() {
     const float inv_hc = 1.0f / (float) hparams.dsv4_hc_mult;
     shexp_gate_up.assign(n_layer, nullptr);
 
-    const bool do_router_f16  = !getenv("LLAMA_M1_ROUTER_F32");
-    const bool do_hc_scale    = !getenv("LLAMA_M1_HC_SCALE_DISABLE");
-    const bool do_shexp_stack = !getenv("LLAMA_M1_SHEXP_STACK_DISABLE");
+    const bool do_router_f16   = !getenv("LLAMA_M1_ROUTER_F32");
+    const bool do_hc_scale     = !getenv("LLAMA_M1_HC_SCALE_DISABLE");
+    const bool do_shexp_stack  = !getenv("LLAMA_M1_SHEXP_STACK_DISABLE");
+    const bool do_prefill_f16  = !getenv("LLAMA_M1_PREFILL_F16_DISABLE");
+
+    auto make_prefill_f16 = [&](ggml_tensor * w) {
+        if (!w || !w->buffer || w->type == GGML_TYPE_F16 || w_scales.get(w)) {
+            return;
+        }
+        prefill_f16[w] = concat_weights({ w }, { w->ne[0], w->ne[1], 1 },
+                format("%s.pf16", w->name).c_str(), nullptr, GGML_TYPE_F16);
+    };
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = layers[il];
@@ -406,6 +415,16 @@ void llama_model_qwen4exp::post_load_data() {
                 }
             }
         }
+        if (do_prefill_f16 && il < (int) hparams.n_layer()) {
+            if (layer.wqkv_z && (layer.wqkv_z->type == GGML_TYPE_Q5_K || layer.wqkv_z->type == GGML_TYPE_Q6_K)) {
+                make_prefill_f16(layer.wqkv_z);
+            }
+            for (ggml_tensor * wu : { layer.hc_attn_up, layer.hc_ffn_up }) {
+                if (wu && (wu->type == GGML_TYPE_Q5_K || wu->type == GGML_TYPE_Q6_K)) {
+                    make_prefill_f16(wu);
+                }
+            }
+        }
     }
 
     if (!getenv("LLAMA_LM_HEAD_SCREEN_DISABLE") && output &&
@@ -438,6 +457,16 @@ llama_model_qwen4exp::graph::build_hc_mix(
     xn = ggml_reshape_2d(ctx0, xn, hc_dim, nt);
     cb(xn, "hc_norm", il);
 
+    auto pick_pf16 = [&](ggml_tensor * w) -> ggml_tensor * {
+        if (nt >= 32 && (!loras || loras->empty())) {
+            auto it = q4m.prefill_f16.find(w);
+            if (it != q4m.prefill_f16.end()) {
+                return it->second;
+            }
+        }
+        return w;
+    };
+
     ggml_tensor * lo = nullptr;
     ggml_tensor * inject = nullptr;
     if (w_down_inject) {
@@ -458,7 +487,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         }
     }
     lo = ggml_silu(ctx0, lo);
-    ggml_tensor * gate = build_lora_mm(w_up, lo);
+    ggml_tensor * gate = build_lora_mm(pick_pf16(w_up), lo);
     cb(gate, "hc_gate", il);
 
     ggml_tensor * mixed = nullptr;
@@ -787,7 +816,15 @@ std::pair<ggml_tensor *, ggml_tensor *> llama_model_qwen4exp::graph::build_qkvz(
 
     if (model.layers[il].wqkv_z) {
         // qkv and z read the same input: one matmul, then the qkv rows and the z rows
-        ggml_tensor * qkvz = build_lora_mm(model.layers[il].wqkv_z, input);
+        const auto & q4m = static_cast<const llama_model_qwen4exp &>(model);
+        ggml_tensor * w = model.layers[il].wqkv_z;
+        if (n_seq_tokens * n_seqs >= 32 && (!loras || loras->empty())) {
+            auto it = q4m.prefill_f16.find(w);
+            if (it != q4m.prefill_f16.end()) {
+                w = it->second;
+            }
+        }
+        ggml_tensor * qkvz = build_lora_mm(w, input);
         cb(qkvz, "linear_attn_qkvz", il);
 
         const int64_t n_z   = hparams.ssm_d_state * hparams.ssm_dt_rank;

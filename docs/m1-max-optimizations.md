@@ -24,6 +24,7 @@ Model: `Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf` (`29.83 GiB`, baked Heretic LoR
 
 | Commit | Area | Change | Measured win | Kill switch / notes |
 | :--- | :--- | :--- | :--- | :--- |
+| `HEAD` | Qwen4 prefill | Dual-representation prefill `F16` shadow weights for `Q5_K` `attn_qkv_gate` (`1.44 GiB`) + `Q6_K` `hc_*_up` (`0.32 GiB`); decode keeps compact quants | `attn_qkv_gate 6585->3795 us/L` (`6.79 TFLOPs`, 1.74x), `pp2048 483->518` (`+7.2%`), `tg64` unchanged, bit-exact PPL | `LLAMA_M1_PREFILL_F16_DISABLE=1`; `+1.76 GiB` RAM |
 | `7908eb533` | MoE prefill | Indirect dispatch for `kernel_mul_mm_id` (skip ~244k empty TG launches/`pp512`) | `+1.4 tok/s` `pp512` | `GGML_METAL_MMID_IND_DISABLE=1` |
 | `6ffabbc3b` | Qwen4 PLE | Dilated `SSM_CONV_SPLIT` (`dil=3`) replacing `IM2COL+CONCAT+MUL_MAT+CONT+SILU` | `-6 ms/pp512` (`->654.8`), `tg64 ->46.86` | `LLAMA_PLE_CONV_SPLIT_DISABLE=1`; cast F16 conv weights to F32 |
 | `6b910f9aa` | Qwen4 attn | Skip `ggml_cont_2d` on attn gate; `UNARY_SIGMOID_MUL` fuses strided 3D view | `-5 ms/pp512` (`->649`) | Lossless |
