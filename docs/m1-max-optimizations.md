@@ -3,18 +3,17 @@
 Dense history of shipped wins and tested dead ends on **Apple M1 Max (24-core, 32 GB, 400 GB/s, 26.8 GiB Metal cap)**.
 **Dead ends are NOT set in stone** - each row lists the baseline and **Revisit when** trigger so agents skip blind retries but re-evaluate when assumptions change.
 
-## Current Baseline (`7908eb533`)
+## Current Baseline (`aaf950f4d`)
 
-Model: `Swift-Qwen4-35B-A3B-IQ4_XS-Heretic.gguf` (`29.83 GiB`, baked Heretic LoRA), flags: `-fa 1 -ctk q8_0 -ctv q8_0 -b 2048 -ub 512`, port `8085` off.
+Model: `Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf` (`30.34 GiB`, `Q4_0` MoE exps + baked Heretic LoRA), flags: `-fa 1 -ctk q8_0 -ctv q8_0 -b 2048 -ub 512`, port `8085` off.
 
-| Metric | Start (runtime LoRA) | Post LoRA bake | **Now (`7908eb533`)** |
-| :--- | ---: | ---: | ---: |
-| `pp512` | `321 tok/s` | `464 tok/s` | **`639-656 tok/s`** |
-| `pp1024` | - | - | **`638.2 tok/s`** |
-| `pp2048` | - | `505-518 tok/s` | **`589-619 tok/s`** |
-| `pp4096` | - | - | **`548.9 tok/s`** |
-| `tg64` | `39.0 tok/s` | `43.4 tok/s` | **`46.86 tok/s`** |
-| 8-chunk PPL (`README.md`) | `2.4400` | `2.4316` | **`2.4325 +/- 0.11104`** (lossless) |
+| Metric | Start (runtime LoRA) | Post LoRA bake | `IQ4_XS` (`7908eb533`) | **Now (`aaf950f4d` + `Q4_0` exps)** |
+| :--- | ---: | ---: | ---: | ---: |
+| `pp512` | `321 tok/s` | `464 tok/s` | `639-656 tok/s` | **`630-661 tok/s`** (desktop) |
+| `pp2048` | - | `505-518 tok/s` | `589-619 tok/s` | **`633-687 tok/s`** |
+| `pp4096` | - | - | `548.9 tok/s` | **`605.0 tok/s`** |
+| `tg64` | `39.0 tok/s` | `43.4 tok/s` | `46.86 tok/s` | **`47.9-49.1 tok/s`** |
+| 4-chunk PPL (`README.md`) | - | - | `4.2100 +/- 0.32485` | **`4.2145 +/- 0.32269`** (`+0.1%`) |
 
 **`pp512` time budget (~780 ms):** `MUL_MAT` `366 ms` (`46%`, `4.8-5.9 TFLOPs` = ~92-100% sustained MMA peak; `attn_qkv_gate` Q5_K `162 ms`, `hc_*` `95 ms`, `ssm_out` `44 ms`, `attn_q/o` `43 ms`, `shexp` `22 ms`) | `MUL_MAT_ID` `310 ms` (`39%`, `17.1 GB` reads) | `GDN R=4` `42.5 ms` (`5.4%`, `1416 us/L`) | `FA` `11 ms` (`1.4%`; `56 ms` at `n_kv=2048`, `109 ms` at `n_kv=4096`) | working-set eviction tax `~20-30 ms` on layers `0-9` (`29.83 > 26.8 GiB`).
 
