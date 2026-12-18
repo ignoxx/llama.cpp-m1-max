@@ -625,6 +625,7 @@ typedef struct {
     int32_t  ne21; // n_tokens
     int32_t  ne20;  // n_expert_used
     uint64_t nb21;
+    int32_t  grid_y;
 } ggml_metal_kargs_mul_mm_id_map0;
 
 typedef struct {

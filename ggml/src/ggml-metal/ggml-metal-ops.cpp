@@ -134,8 +134,9 @@ struct ggml_metal_op {
     // per-encoder cache for mul_mm_id map0 (reused by immediately following up_exps when ids match)
     const ggml_tensor *  last_mm_id_src2  = nullptr;
     const ggml_tensor *  last_mm_id_owner = nullptr;
-    int                  last_mm_id_idx   = -2;
-    int32_t              last_mm_id_ne02  = 0;
+    int                  last_mm_id_idx    = -2;
+    int32_t              last_mm_id_ne02   = 0;
+    int32_t              last_mm_id_grid_y = 0;
     ggml_metal_buffer_id last_mm_id_ind   = { nullptr, 0 };
     ggml_metal_buffer_id last_mm_id_tpe   = { nullptr, 0 };
     ggml_metal_buffer_id last_mm_id_ids   = { nullptr, 0 };
@@ -4169,11 +4170,11 @@ static int64_t ggml_metal_op_mul_mat_id_max_tiles(const ggml_tensor * op) {
 size_t ggml_metal_op_mul_mat_id_extra_tpe(const ggml_tensor * op) {
     assert(op->op == GGML_OP_MUL_MAT_ID);
 
-    // 16-byte indirect-dispatch header for kernel_mul_mm_id_zero + row map of kernel_mul_mm_id:
+    // 32-byte indirect-dispatch header (16B for zero + 16B for mul_mm_id) + row map of kernel_mul_mm_id:
     // total tile count + one (expert, first entry, valid rows) descriptor per tile
     const int64_t max_tiles = ggml_metal_op_mul_mat_id_max_tiles(op);
 
-    return 16 + ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
+    return 32 + ggml_type_size(GGML_TYPE_I32)*(1 + 3*max_tiles);
 }
 
 size_t ggml_metal_op_mul_mat_id_extra_ids(const ggml_tensor * op) {
@@ -4232,8 +4233,10 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         //    default: break;
         //}
 
-        // extra buffers for intermediate id mapping: 16B indirect args for zero, then tpe, then ids
+        // extra buffers for intermediate id mapping: 32B indirect args (zero + mul_mm_id), then tpe, then ids
         static const bool mmid_cache_disable = getenv("GGML_METAL_MMID_CACHE_DISABLE") != nullptr;
+        static const bool mmid_ind_disable   = getenv("GGML_METAL_MMID_IND_DISABLE")   != nullptr;
+        const int32_t mm_grid_y = (ne01 + 63)/64;
 
         auto owner_disjoint = [](const ggml_tensor * a, const ggml_tensor * b) {
             if (!a || !b || !a->buffer || !b->buffer || a->buffer != b->buffer) {
@@ -4250,6 +4253,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             idx == ctx->last_mm_id_idx + 1 &&
             ctx->last_mm_id_src2 == op->src[2] &&
             ctx->last_mm_id_ne02 == ne02 &&
+            ctx->last_mm_id_grid_y == mm_grid_y &&
             ctx->last_mm_id_tpe.metal != nullptr &&
             owner_disjoint(ctx->last_mm_id_owner, op);
 
@@ -4266,7 +4270,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             bid_ind.offs += ggml_nbytes(op);
 
             bid_tpe = bid_ind;
-            bid_tpe.offs += 16;
+            bid_tpe.offs += 32;
 
             bid_ids = bid_ind;
             bid_ids.offs += ggml_metal_op_mul_mat_id_extra_tpe(op);
@@ -4280,6 +4284,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                     ne21, // n_tokens
                     ne20, // n_expert_used
                     nb21,
+                    mm_grid_y,
                 };
 
                 auto pipeline = ggml_metal_library_get_pipeline_mul_mm_id_map0(lib, ne02, ne20);
@@ -4308,7 +4313,8 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             ctx->last_mm_id_src2  = op->src[2];
             ctx->last_mm_id_owner = op;
             ctx->last_mm_id_idx   = idx;
-            ctx->last_mm_id_ne02  = ne02;
+            ctx->last_mm_id_ne02   = ne02;
+            ctx->last_mm_id_grid_y = mm_grid_y;
             ctx->last_mm_id_ind   = bid_ind;
             ctx->last_mm_id_tpe   = bid_tpe;
             ctx->last_mm_id_ids   = bid_ids;
@@ -4368,9 +4374,14 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
 
             ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
 
-            const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
-
-            ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, (ne01 + 63)/64, 1, 128, 1, 1);
+            if (!mmid_ind_disable) {
+                ggml_metal_buffer_id bid_mm_ind = bid_ind;
+                bid_mm_ind.offs += 16;
+                ggml_metal_encoder_dispatch_threadgroups_indirect(enc, bid_mm_ind, 128, 1, 1);
+            } else {
+                const int max_tiles = (int) ggml_metal_op_mul_mat_id_max_tiles(op);
+                ggml_metal_encoder_dispatch_threadgroups(enc, max_tiles, mm_grid_y, 1, 128, 1, 1);
+            }
         }
     } else {
         static const bool situ_disable   = getenv("GGML_METAL_MMID_SITU_DISABLE") && atoi(getenv("GGML_METAL_MMID_SITU_DISABLE")) != 0;
