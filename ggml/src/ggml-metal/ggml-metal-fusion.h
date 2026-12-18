@@ -53,6 +53,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_ID_REDUCE, // MUL_MAT_ID (Q6_K/Q4_K) + MOE_REDUCE (MUL + VIEWs + ADDs)
     GGML_METAL_FUSION_SILU_MUL_MAT,      // UNARY (silu) + MUL_MAT (BF16, small-K decode)
     GGML_METAL_FUSION_SILU_MM_HC_PRE,    // UNARY (silu) + MUL_MAT (Q6_K, K=256) + RESHAPE + DSV4_HC_PRE (gated, hc=4)
+    GGML_METAL_FUSION_HC_POST_RMS_NORM_MUL, // DSV4_HC_POST (nocomb) + RMS_NORM + MUL (dual-output: post + norm)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

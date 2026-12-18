@@ -1114,6 +1114,7 @@ static const std::vector<ggml_op> ops_mul_mat_id_situ        = { GGML_OP_MUL_MAT
 static const std::vector<ggml_op> ops_moe_down_conv          = { GGML_OP_MUL_MAT_ID, GGML_OP_SSM_CONV_STEP };
 static const std::vector<ggml_op> ops_mul_mat_id_swiglu      = { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 static const std::vector<ggml_op> ops_sigmoid_scale_hc_post  = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_hc_post_rms_norm_mul   = { GGML_OP_DSV4_HC_POST, GGML_OP_RMS_NORM, GGML_OP_MUL };
 static const std::vector<ggml_op> ops_silu_mul_mat           = { GGML_OP_UNARY, GGML_OP_MUL_MAT };
 static const std::vector<ggml_op> ops_silu_mm_hc_pre         = { GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE };
 
@@ -1449,6 +1450,116 @@ static bool ggml_metal_fusion_check_sigmoid_scale_hc_post(
     return true;
 }
 
+// DSV4_HC_POST (nocomb) + RMS_NORM + MUL (dual-output: post residual stream + normalized stream)
+static bool ggml_metal_fusion_check_hc_post_rms_norm_mul(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    static const bool disabled = getenv("GGML_METAL_HC_POST_NORM_DISABLE") != nullptr;
+    if (disabled) {
+        return false;
+    }
+
+    const ggml_tensor * post = nodes[0];
+    const ggml_tensor * rms  = nodes[1];
+    const ggml_tensor * mul  = nodes[2];
+
+    if (post->op != GGML_OP_DSV4_HC_POST || rms->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+
+    // nocomb variant only; rms consumes post; mul consumes rms and weight w
+    if (post->src[3] != nullptr || rms->src[0] != post) {
+        return false;
+    }
+
+    const ggml_tensor * w = (mul->src[0] == rms) ? mul->src[1] :
+                            (mul->src[1] == rms) ? mul->src[0] : nullptr;
+    if (!w) {
+        return false;
+    }
+
+    const ggml_tensor * x        = post->src[0];
+    const ggml_tensor * residual = post->src[1];
+    const ggml_tensor * inject   = post->src[2];
+
+    if (x->type != GGML_TYPE_F32 || residual->type != GGML_TYPE_F32 ||
+        inject->type != GGML_TYPE_F32 || post->type != GGML_TYPE_F32 ||
+        rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+        w->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    const int64_t n_embd = x->ne[0];
+    if (residual->ne[1] != 4 || n_embd <= 0 || (n_embd % 4) != 0 || n_embd > 4096) {
+        return false;
+    }
+
+    if (x->ne[2] != 1 || x->ne[3] != 1 || residual->ne[3] != 1 ||
+        post->ne[3] != 1 || mul->ne[3] != 1) {
+        return false;
+    }
+
+    if (w->ne[0] != n_embd || (w->ne[1] != 1 && w->ne[1] != 4) || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+
+    // float4 vectorization requires contiguous dim 0 and 16-byte-aligned row strides
+    if (x->nb[0] != sizeof(float) || residual->nb[0] != sizeof(float) ||
+        post->nb[0] != sizeof(float) || mul->nb[0] != sizeof(float) ||
+        w->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    if ((x->nb[1] % 16) != 0 ||
+        (residual->nb[1] % 16) != 0 || (residual->nb[2] % 16) != 0 ||
+        (post->nb[1] % 16) != 0 || (post->nb[2] % 16) != 0 ||
+        (mul->nb[1] % 16) != 0 || (mul->nb[2] % 16) != 0 ||
+        (w->ne[1] > 1 && (w->nb[1] % 16) != 0)) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if ((((uintptr_t) x->data) % 16) != 0 ||
+            (((uintptr_t) residual->data) % 16) != 0 ||
+            (((uintptr_t) w->data) % 16) != 0 ||
+            (((uintptr_t) post->data) % 16) != 0 ||
+            (((uintptr_t) mul->data) % 16) != 0) {
+            return false;
+        }
+
+        // Strict non-overlap check (no same_memory exemption): all 4 streams read
+        // the shared 1-stream `x` concurrently, so neither `post` nor `mul` may alias
+        // any input or each other.
+        auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            if (!a || !b || !a->data || !b->data || !a->buffer || !b->buffer || a->buffer != b->buffer) {
+                return false;
+            }
+            const uintptr_t a0 = (uintptr_t) a->data;
+            const uintptr_t a1 = a0 + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+            const uintptr_t b0 = (uintptr_t) b->data;
+            const uintptr_t b1 = b0 + ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+            return a0 < b1 && b0 < a1;
+        };
+
+        if (overlaps(post, x) || overlaps(post, residual) || overlaps(post, inject) || overlaps(post, w) ||
+            overlaps(mul,  x) || overlaps(mul,  residual) || overlaps(mul,  inject) || overlaps(mul,  w) ||
+            overlaps(post, mul)) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
     { GGML_METAL_FUSION_NORM_MUL_ADD, ops_norm_mul_add,     {}, false, ggml_metal_fusion_check_norm },
@@ -1507,7 +1618,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ID_SITU,       ops_mul_mat_id_situ,       {}, true,  ggml_metal_fusion_check_mul_mat_id_situ },
     { GGML_METAL_FUSION_MOE_DOWN_CONV,         ops_moe_down_conv,         {}, true,  ggml_metal_fusion_check_moe_down_conv },
     { GGML_METAL_FUSION_MUL_MAT_ID_SWIGLU,     ops_mul_mat_id_swiglu,     {}, true,  ggml_metal_fusion_check_mul_mat_id_swiglu },
-    { GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, ops_sigmoid_scale_hc_post, {}, false, ggml_metal_fusion_check_sigmoid_scale_hc_post },
+    { GGML_METAL_FUSION_SIGMOID_SCALE_HC_POST, ops_sigmoid_scale_hc_post, {},  false, ggml_metal_fusion_check_sigmoid_scale_hc_post },
+    { GGML_METAL_FUSION_HC_POST_RMS_NORM_MUL,  ops_hc_post_rms_norm_mul,  {0}, false, ggml_metal_fusion_check_hc_post_rms_norm_mul },
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_8,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_6,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },
     { GGML_METAL_FUSION_MUL_MAT_ID_REDUCE,     ops_mmid_reduce_4,         {}, true,  ggml_metal_fusion_check_mul_mat_id_reduce },

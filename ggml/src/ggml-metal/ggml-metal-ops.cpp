@@ -1856,6 +1856,54 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_encoder_t enc = ctx->enc;
+
+    if (op->op == GGML_OP_DSV4_HC_POST && ctx->use_fusion()) {
+        int n = 1;
+        const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_RMS_NORM_MUL) {
+            const ggml_tensor * rms = ctx->node(idx + 1);
+            const ggml_tensor * mul = ctx->node(idx + 2);
+
+            const ggml_tensor * x        = op->src[0];
+            const ggml_tensor * residual = op->src[1];
+            const ggml_tensor * post     = op->src[2];
+            const ggml_tensor * w_norm   = (mul->src[0] == rms) ? mul->src[1] : mul->src[0];
+
+            ggml_metal_kargs_dsv4_hc_post_rms_norm_mul args = {
+                /*.n_embd     =*/ (int32_t) x->ne[0],
+                /*.n_tokens   =*/ (int32_t) x->ne[1],
+                /*.nb_x1      =*/ x->nb[1],
+                /*.nb_r1      =*/ residual->nb[1],
+                /*.nb_r2      =*/ residual->nb[2],
+                /*.nb_p0      =*/ post->nb[0],
+                /*.nb_p1      =*/ post->nb[1],
+                /*.nb_w1      =*/ w_norm->ne[1] == 1 ? 0 : w_norm->nb[1],
+                /*.nb_d1      =*/ op->nb[1],
+                /*.nb_d2      =*/ op->nb[2],
+                /*.nb_n1      =*/ mul->nb[1],
+                /*.nb_n2      =*/ mul->nb[2],
+                /*.post_scale =*/ ggml_get_op_params_f32(op, 0),
+                /*.eps        =*/ ggml_get_op_params_f32(rms, 0),
+            };
+
+            ctx->count_fusions(fusion);
+
+            auto pipeline = ggml_metal_library_get_pipeline_hc_post_rms_norm_mul(ctx->lib);
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(x),        1);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(residual), 2);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(post),     3);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(w_norm),   4);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),       5);
+            ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(mul),      6);
+
+            ggml_metal_encoder_dispatch_threadgroups(enc, 4, args.n_tokens, 1, 32, 8, 1);
+
+            return n;
+        }
+    }
+
     auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc(ctx->lib, op);
 
     ggml_metal_encoder_set_pipeline(enc, pipeline);
