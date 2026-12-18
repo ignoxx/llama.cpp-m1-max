@@ -1159,6 +1159,17 @@ typedef struct {
 } ggml_metal_kargs_rms_norm_pair;
 
 typedef struct {
+    int32_t  hidden_size;
+    int32_t  n_tokens;
+    int32_t  kernel_size;
+    int32_t  group_size;
+    int32_t  n_groups;
+    int32_t  block_size;
+    int32_t  side;
+    int32_t  pad;
+} ggml_metal_kargs_dflash2_conv;
+
+typedef struct {
     int32_t  n;          // taps
     int32_t  d_inner;
     uint64_t nb_p1;      // past strides

@@ -1130,9 +1130,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "ANE_MM",
     "ANE_WAIT",
     "RMS_NORM_PAIR",
+    "DFLASH2_CONV",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1259,9 +1260,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "ane_mm(x)",
     "ane_wait(x)",
     "rms_norm_pair(x)",
+    "dflash2_conv(x)",
 };
 
-static_assert(GGML_OP_COUNT == 112, "GGML_OP_COUNT != 112");
+static_assert(GGML_OP_COUNT == 113, "GGML_OP_COUNT != 113");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6146,6 +6148,38 @@ struct ggml_tensor * ggml_rms_norm_pair_mm(
     result->src[0] = cur;
     result->src[1] = msg;
     result->src[2] = w;
+
+    return result;
+}
+
+// ggml_dflash2_conv
+
+struct ggml_tensor * ggml_dflash2_conv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * hidden,
+        struct ggml_tensor  * dynamic,
+        struct ggml_tensor  * base,
+        int32_t               kernel_size,
+        int32_t               group_size,
+        int32_t               block_size,
+        int32_t               side) {
+    GGML_ASSERT(hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32);
+    GGML_ASSERT(base->type == GGML_TYPE_F32 || base->type == GGML_TYPE_F16);
+    GGML_ASSERT(ggml_is_contiguous(hidden) && ggml_is_contiguous(dynamic) && ggml_is_contiguous(base));
+    GGML_ASSERT(hidden->ne[0] % group_size == 0);
+    GGML_ASSERT(hidden->ne[1] == dynamic->ne[1] && hidden->ne[1] % block_size == 0);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden->ne[0], hidden->ne[1]);
+
+    ggml_set_op_params_i32(result, 0, kernel_size);
+    ggml_set_op_params_i32(result, 1, group_size);
+    ggml_set_op_params_i32(result, 2, block_size);
+    ggml_set_op_params_i32(result, 3, side);
+
+    result->op     = GGML_OP_DFLASH2_CONV;
+    result->src[0] = hidden;
+    result->src[1] = dynamic;
+    result->src[2] = base;
 
     return result;
 }

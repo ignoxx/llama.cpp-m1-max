@@ -84,6 +84,7 @@ void ggml_metal_ane_prepare(ggml_metal_device_t dev, struct ggml_cgraph * gf, vo
 int ggml_metal_op_ssm_conv_step     (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_gate_mix          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rms_norm_pair     (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_dflash2_conv      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_rel_bias_table    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_lm_head_screen    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_attn_out_conv     (ggml_metal_op_t ctx, int idx);

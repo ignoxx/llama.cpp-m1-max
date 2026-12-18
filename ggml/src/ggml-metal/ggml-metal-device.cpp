@@ -693,6 +693,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_pair(gg
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggml_metal_library_t lib, const ggml_tensor * op) {
+    const char * name = op->src[2]->type == GGML_TYPE_F16 ? "kernel_dflash2_conv_f16" : "kernel_dflash2_conv_f32";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lm_head_screen(ggml_metal_library_t lib, const ggml_tensor * op) {
     const char * name = op->src[0]->type == GGML_TYPE_Q6_K ? "kernel_lm_head_screen_q6_K" : "kernel_lm_head_screen_q8_0";
 

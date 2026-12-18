@@ -1426,6 +1426,66 @@ kernel void kernel_lm_head_screen_q6_K(
     }
 }
 
+// DFlash2 fused grouped dynamic causal conv:
+// result[c, tok] = sum_{tap=0}^{min(pos, K-1)} (base[c, tap, side] + dynamic[c/group_size, tap, side, tok]) * hidden[c, tok - tap]
+template<typename base_t>
+void kernel_dflash2_conv_impl(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const float  * hidden,
+        device const float  * dynamic,
+        device const base_t * base,
+        device       float  * dst,
+        uint3  tgpig,
+        ushort tiitg,
+        ushort3 ntg3) {
+    const int c   = (int) (tgpig.x * ntg3.x + tiitg);
+    const int tok = (int) tgpig.y;
+    if (c >= args.hidden_size || tok >= args.n_tokens) {
+        return;
+    }
+
+    const int pos    = tok % args.block_size;
+    const int n_taps = min(args.kernel_size, pos + 1);
+    const int grp    = c / args.group_size;
+    const int ng     = args.n_groups;
+    const int K      = args.kernel_size;
+    const int H      = args.hidden_size;
+
+    const int dyn_base  = tok * (ng * K * 2) + args.side * (ng * K) + grp;
+    const int base_off  = args.side * (H * K) + c;
+
+    float acc = 0.0f;
+    for (int tap = 0; tap < n_taps; ++tap) {
+        const float w = float(base[base_off + tap * H]) + dynamic[dyn_base + tap * ng];
+        acc += w * hidden[(tok - tap) * H + c];
+    }
+    dst[tok * H + c] = acc;
+}
+
+kernel void kernel_dflash2_conv_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const float * hidden,
+        device const float * dynamic,
+        device const float * base,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    kernel_dflash2_conv_impl<float>(args, hidden, dynamic, base, dst, tgpig, tiitg, ntg3);
+}
+
+kernel void kernel_dflash2_conv_f16(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const float * hidden,
+        device const float * dynamic,
+        device const half  * base,
+        device       float * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort3 ntg3[[threads_per_threadgroup]]) {
+    kernel_dflash2_conv_impl<half>(args, hidden, dynamic, base, dst, tgpig, tiitg, ntg3);
+}
+
 // ggml_rms_norm_pair_mm: fused [rms_norm(cur); rms_norm(msg)] @ w^T (F16)
 // tgpig = (token, slice, row_tile_of_4), nth = 128 (4 simdgroups, 1 row/sg, 64B shmem for full GPU occupancy)
 kernel void kernel_rms_norm_pair_mm_f16(

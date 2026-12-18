@@ -2062,6 +2062,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             return op->src[4] == NULL || has_simdgroup_reduction;
         case GGML_OP_RMS_NORM_PAIR:
             return has_simdgroup_reduction;
+        case GGML_OP_DFLASH2_CONV:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16);
         case GGML_OP_REL_BIAS_TABLE:
             return op->src[0]->ne[0] <= 32;
         case GGML_OP_LM_HEAD_SCREEN:

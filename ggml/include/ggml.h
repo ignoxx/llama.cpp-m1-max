@@ -446,6 +446,7 @@ extern "C" {
         GGML_OP_ANE_MM,
         GGML_OP_ANE_WAIT,
         GGML_OP_RMS_NORM_PAIR,
+        GGML_OP_DFLASH2_CONV,
 
         GGML_OP_COUNT,
     };
@@ -2520,6 +2521,18 @@ extern "C" {
             struct ggml_tensor  * msg,
             struct ggml_tensor  * w,
             float                 eps);
+
+    // DFlash2 fused grouped dynamic causal conv:
+    // hidden [H, T], dynamic [n_groups * K * 2, T], base [H, K, 2] -> [H, T]
+    GGML_API struct ggml_tensor * ggml_dflash2_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * base,
+            int32_t               kernel_size,
+            int32_t               group_size,
+            int32_t               block_size,
+            int32_t               side);
 
     // one-token causal depthwise conv: window = [past[0..n-2, c], cur[c]], y[c] = sum_k window[k]*c[k, c]
     // past [n-1, d_inner, n_seqs] (rows of contiguous floats), cur [d_inner, n_seqs], c [n, d_inner]
