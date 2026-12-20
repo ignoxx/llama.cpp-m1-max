@@ -1,23 +1,23 @@
-# Swift-Qwen4-35B-A3B Q4_0-exps + Heretic v2 (128K, q8_0 KV, vision, 411 MB Q8_0 DFlash-2 + n-gram spec;
+# Swift-Qwen4-35B-A3B GSQ-RCO-IQ3_S (15.47 GiB Metal + 10.73 GiB IQ4_NL PLE on CPU/SSD,
+# 64K default ctx [override via QWEN4_CONTEXT_WINDOW=131072], q8_0 KV, vision, 411 MB Q8_0 DFlash-2 + n-gram spec;
 # disable drafter with QWEN4_DFLASH2=0, or disable vision with QWEN4_VISION=0)
-MODEL="${QWEN4_MODEL:-$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-Q4_0-Heretic.gguf}"
+MODEL="${QWEN4_MODEL:-$HOME/models/Swift-Qwen4-35B-A3B-GGUF/Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf}"
 MMPROJ="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mmproj-Qwen4-35B-A3B-BF16.gguf"
 DFLASH2_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/dflash2-Qwen4-35B-A3B-Q8_0.gguf"
 MTP_MODEL="$HOME/models/Qwen4-35B-A3B-GGUF-13973011/mtp-Qwen4-35B-A3B-Q4_K_M.gguf"
 SLOTS="${QWEN4_SLOTS:-$HOME/.cache/qwen4-slots}"
 mkdir -p "$SLOTS"
 
-# Disable +3.08 GiB prefill_f16 Metal shadow weights so 128K KV + vision + DFlash-2 stay
-# cleanly under M1 Max's 24.96 GiB Metal working-set cap (~1.63 GiB free, zero swap).
+# Keep Metal footprint ~18-19 GiB on a 32 GB Mac so macOS, Ghostty, and T3 Code stay smooth.
 export LLAMA_M1_PREFILL_F16_DISABLE="${LLAMA_M1_PREFILL_F16_DISABLE:-1}"
 
 EXTRA_ARGS=(
   --fit off
-  -c "${QWEN4_CONTEXT_WINDOW:-131072}" -np 1 -b 2048 -ub 512
+  -c "${QWEN4_CONTEXT_WINDOW:-65536}" -np 1 -b 2048 -ub 512
   -ctk q8_0 -ctv q8_0
   --cache-ram 0
   --slot-save-path "$SLOTS"
-  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+  --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.2
 )
 
 if [[ "${QWEN4_VISION:-1}" != "0" && -f "$MMPROJ" ]]; then
