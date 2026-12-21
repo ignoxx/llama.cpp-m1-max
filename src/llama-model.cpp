@@ -2199,8 +2199,12 @@ ggml_tensor * llama_model::concat_weights(const std::vector<const ggml_tensor *>
 
     const ggml_type type = srcs[0]->type;
     const auto * traits = ggml_get_type_traits(type);
+    // BF16 (as in ggml-org's Qwen4 Q4_K_M) goes through the same per-row to_float path as quantized types.
     const bool to_f16 = type_out == GGML_TYPE_F16 && type != GGML_TYPE_F16 &&
-        (type == GGML_TYPE_F32 || (ggml_is_quantized(type) && traits->to_float != nullptr));
+        (type == GGML_TYPE_F32 || ((ggml_is_quantized(type) || type == GGML_TYPE_BF16) && traits->to_float != nullptr));
+    if (type_out != GGML_TYPE_COUNT && type_out != type && !to_f16) {
+        LLAMA_LOG_ERROR("%s: cannot convert %s (%s) to %s\n", __func__, srcs[0]->name, ggml_type_name(type), ggml_type_name(type_out));
+    }
     GGML_ASSERT(type_out == GGML_TYPE_COUNT || type_out == type || to_f16);
 
     size_t nbytes = 0;
