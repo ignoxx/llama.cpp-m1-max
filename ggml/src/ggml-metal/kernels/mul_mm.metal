@@ -31,6 +31,41 @@ struct mul_mm_dequant<half, block_f8_e4m3, nl, dequantize_func, T0, T1> {
     }
 };
 
+template<typename S0, short nl, void (*dequantize_func)(device const block_iq3_s *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+struct mul_mm_dequant<S0, block_iq3_s, nl, dequantize_func, T0, T1> {
+    static inline void apply(device const block_iq3_s * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const half * lut) {
+        dequantize_iq3_s_lut(x, il, reg, (threadgroup const uint32_t *) lut);
+    }
+};
+
+template<typename S0, short nl, void (*dequantize_func)(device const block_iq3_xxs *, short, thread typename value_type_4x4<S0>::type &), typename T0, typename T1>
+struct mul_mm_dequant<S0, block_iq3_xxs, nl, dequantize_func, T0, T1> {
+    static inline void apply(device const block_iq3_xxs * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const half * lut) {
+        dequantize_iq3_xxs_lut(x, il, reg, (threadgroup const uint32_t *) lut);
+    }
+};
+
+template<typename S0, typename block_q, void (*dequantize_func)(device const block_q *, short, thread typename value_type_4x4<S0>::type &)>
+struct mul_mm_id_dequant {
+    static inline void apply(device const block_q * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const uint32_t * lut) {
+        dequantize_func(x, il, reg);
+    }
+};
+
+template<typename S0, void (*dequantize_func)(device const block_iq3_s *, short, thread typename value_type_4x4<S0>::type &)>
+struct mul_mm_id_dequant<S0, block_iq3_s, dequantize_func> {
+    static inline void apply(device const block_iq3_s * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const uint32_t * lut) {
+        dequantize_iq3_s_lut(x, il, reg, lut);
+    }
+};
+
+template<typename S0, void (*dequantize_func)(device const block_iq3_xxs *, short, thread typename value_type_4x4<S0>::type &)>
+struct mul_mm_id_dequant<S0, block_iq3_xxs, dequantize_func> {
+    static inline void apply(device const block_iq3_xxs * x, short il, thread typename value_type_4x4<S0>::type & reg, threadgroup const uint32_t * lut) {
+        dequantize_iq3_xxs_lut(x, il, reg, lut);
+    }
+};
+
 // each block_q contains 16*nl weights
 
 template<
@@ -64,14 +99,28 @@ kernel void kernel_mul_mm(
     threadgroup S0 * sa = (threadgroup S0 *)(shmem);
     threadgroup S1 * sb = (threadgroup S1 *)(shmem + NR0*NK*sizeof(S0));
 
-    constexpr bool use_lut = is_same<S0, half>::value && is_same<block_q, block_f8_e4m3>::value;
+    constexpr bool use_lut         = is_same<S0, half>::value && is_same<block_q, block_f8_e4m3>::value;
+    constexpr bool use_iq3s_lut    = is_same<block_q, block_iq3_s>::value;
+    constexpr bool use_iq3xxs_lut  = is_same<block_q, block_iq3_xxs>::value;
 
-    const size_t smem_lut = FC_mul_mm_bc_out ? 8192 : (NR0*NK*sizeof(S0) + NR1*NK*sizeof(S1));
+    const size_t smem_lut = (sizeof(S0) == 4) ? 12288 : (FC_mul_mm_bc_out ? 8192 : (NR0*NK*sizeof(S0) + NR1*NK*sizeof(S1)));
     threadgroup half * lut = (threadgroup half *)(shmem + smem_lut);
 
     if (use_lut) {
         for (int i = tiitg; i < 256; i += 128) {
             lut[i] = (half) f8_e4m3_to_fp32(i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (use_iq3s_lut) {
+        threadgroup uint32_t * iq3s_lut = (threadgroup uint32_t *) lut;
+        for (int i = tiitg; i < 512; i += 128) {
+            iq3s_lut[i] = iq3s_grid[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (use_iq3xxs_lut) {
+        threadgroup uint32_t * iq3xxs_lut = (threadgroup uint32_t *) lut;
+        for (int i = tiitg; i < 256; i += 128) {
+            iq3xxs_lut[i] = iq3xxs_grid[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
@@ -569,6 +618,22 @@ kernel void kernel_mul_mm_id(
     // simdgroups 2,3 own rows NR1H..NR1-1
     const bool sg_active = has_hi || sgitg < 2;
 
+    constexpr bool use_iq3s_lut   = is_same<block_q, block_iq3_s>::value;
+    constexpr bool use_iq3xxs_lut = is_same<block_q, block_iq3_xxs>::value;
+    const size_t smem_lut = (sizeof(S0) == 4) ? 12288 : 8192;
+    threadgroup uint32_t * iq3s_lut = (threadgroup uint32_t *)(shmem + smem_lut);
+    if (use_iq3s_lut) {
+        for (int i = tiitg; i < 512; i += 128) {
+            iq3s_lut[i] = iq3s_grid[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else if (use_iq3xxs_lut) {
+        for (int i = tiitg; i < 256; i += 128) {
+            iq3s_lut[i] = iq3xxs_grid[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
@@ -590,7 +655,7 @@ kernel void kernel_mul_mm_id(
             }
         } else {
             S0_4x4 temp_a;
-            dequantize_func(x, il, temp_a);
+            mul_mm_id_dequant<S0, block_q, dequantize_func>::apply(x, il, temp_a, iq3s_lut);
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 

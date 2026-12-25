@@ -1258,6 +1258,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
         if (tsrc0 == GGML_TYPE_F8_E4M3 && !prec_f32) {
             res.smem += 256*sizeof(uint16_t);
         }
+        if (tsrc0 == GGML_TYPE_IQ3_S) {
+            res.smem += 512*sizeof(uint32_t);
+        } else if (tsrc0 == GGML_TYPE_IQ3_XXS) {
+            res.smem += 256*sizeof(uint32_t);
+        }
     }
 
     res.nsg = N_MM_SIMD_GROUP_X * N_MM_SIMD_GROUP_Y;
@@ -1602,6 +1607,11 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id(ggml_m
     }
 
     res.smem = prec_f32 ? 12288 : 8192;
+    if (tsrc0 == GGML_TYPE_IQ3_S) {
+        res.smem += 512*sizeof(uint32_t);
+    } else if (tsrc0 == GGML_TYPE_IQ3_XXS) {
+        res.smem += 256*sizeof(uint32_t);
+    }
 
     return res;
 }
